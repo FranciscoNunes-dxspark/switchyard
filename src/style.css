@@ -1471,7 +1471,7 @@ body.custom-titlebar .win-controls::before {
   background: var(--hairline-strong);
 }
 
-/* ================= the yard (src/features.ts) ================= */
+/* ================= the yard (src/yard/) ================= */
 
 /* A request waiting in the pane counts as "needs you", whatever Claude last reported. */
 .perm-wait .dot { background: var(--accent) !important; animation: none !important; }
