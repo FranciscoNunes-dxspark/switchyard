@@ -1,6 +1,6 @@
 // The yard's rules, as plain functions (no DOM, no backend): which permission requests
 // a saved rule answers, when two sessions would collide on a file, how fast the plan's
-// limit is being used, and the small formats shared by the features in features.ts.
+// limit is being used, and the small formats shared by the features in src/yard/.
 
 // ---------- permission rules ----------
 
