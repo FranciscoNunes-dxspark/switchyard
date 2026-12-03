@@ -638,6 +638,8 @@ mod tests {
         run(&dir, &["init", "-q", "-b", "main"]);
         run(&dir, &["config", "user.email", "t@t"]);
         run(&dir, &["config", "user.name", "t"]);
+        // The tests compare file contents; Git for Windows would check files out with CRLF.
+        run(&dir, &["config", "core.autocrlf", "false"]);
         std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         std::fs::write(dir.join("dir/b.txt"), "b\n").unwrap();
         std::fs::write(dir.join(".gitignore"), "ignored.log\n").unwrap();
@@ -645,9 +647,10 @@ mod tests {
         run(&dir, &["add", "."]);
         run(&dir, &["commit", "-qm", "init"]);
         // Git reports paths with symlinks resolved (macOS's /var → /private/var).
-        let dir = dir.canonicalize().unwrap();
-        let s = dir.to_string_lossy().into_owned();
-        (dir, s)
+        // On Windows that gives a `\\?\` path, which git can't use and the app never passes.
+        let s = dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+        (PathBuf::from(&s), s)
     }
 
     fn read(p: PathBuf) -> String {
