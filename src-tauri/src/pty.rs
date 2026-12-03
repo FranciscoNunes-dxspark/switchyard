@@ -366,6 +366,8 @@ pub fn pty_spawn(
     let dir_ok = std::fs::create_dir_all(&dir).is_ok();
     // This program, which the hooks and the conductor's MCP server run as a helper.
     let exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned());
+    // ...through the small helper program beside it, when it's there (it starts much faster).
+    let exe = exe.map(|e| crate::bridge::helper_program(&e).unwrap_or(e));
     let mut args = args;
     let user_settings = take_user_settings(&mut args, Path::new(&cwd));
     let settings_file = (dir_ok && !args.iter().any(|a| a == "--settings" || a.starts_with("--settings=")))

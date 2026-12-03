@@ -1,0 +1,17 @@
+# The hook helper: see src/helper.rs. A package of its own (not a member of the app's)
+# so it can be built before the app, which bundles it (tauri.conf.json: externalBin).
+[package]
+name = "switchyard-hook"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+panic = "abort"
+
+[workspace]
