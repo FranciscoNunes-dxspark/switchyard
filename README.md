@@ -85,7 +85,8 @@ Switchyard also listens to each session (through Claude Code's own hooks, see
   background; a session whose changes would conflict with another's gets a chip naming the files.
 - **Checkpoints** – the files are snapshotted before every prompt (hidden git refs; your branch and
   index aren't touched). In the Changes panel, pick *Since <prompt>* to see what one turn did,
-  **Roll back** to it, or **Branch off** into a new work tree from it.
+  **Roll back** to it, or **Branch off** into a new work tree from it. Untracked files over 50 MB
+  are left out of checkpoints.
 - **Revert one part** – hover a hunk in the Changes panel and click **Revert**; right-click a file to
   discard all its changes. A checkpoint is taken first.
 - **Stuck watchdog** – flags a session that has worked for 10 minutes without a tool call, has run
@@ -137,6 +138,12 @@ Its scenarios are ways a session used to freeze, ignore input or end up in a wro
 state (each one fails on the code before its fix), and the features above driven by
 the events Claude Code's hooks send. `node tests/ui.mjs "merge train"` runs the scenarios
 whose name contains that text; `SHOTS=<folder>` saves screenshots along the way.
+
+`node tests/perf.mjs` prints how much work the web view does with 8 sessions (idle, terminal
+output, state changes, hook events). For the backend,
+`BENCH_DIR=<a repository> cargo test --release -- --ignored snapshot_speed --nocapture` times
+checkpoints and the conflict forecast there, and `BENCH_FILE=<a transcript> … digest_speed` the
+"while you were away" digest.
 
 ## Releases and updates
 

@@ -2355,6 +2355,8 @@ async function refreshChanges(reset: boolean) {
       } else changesScope = "";
       renderScope();
     }
+    // The checkpoint queries count too: the next refresh waits 20x what this one took.
+    changesCostMs = performance.now() - t0;
     info.textContent = files.length
       ? `${files.length} file${files.length === 1 ? "" : "s"} changed${since}${res.branch ? ` on ${res.branch}` : ""}`
       : `No changes${since}${res.branch ? ` on ${res.branch}` : ""}`;

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +31,10 @@ use tauri::State;
 const MAX_REQUEST: u64 = 4 * 1024 * 1024;
 /// A hook holds Claude up while it waits, so the web view gets this long to answer.
 const HOOK_WAIT: Duration = Duration::from_secs(4);
+/// ...unless it just failed to answer one in that time (a frozen or suspended window):
+/// until it answers again, hooks wait only this long, so every tool call of every
+/// session isn't held up for seconds.
+const HOOK_WAIT_STALLED: Duration = Duration::from_millis(250);
 /// A permission request waits for a person (the inbox answers it). After this the
 /// reply is empty and Claude falls back to its own dialog.
 const PERMISSION_WAIT: Duration = Duration::from_secs(30 * 60);
@@ -58,6 +62,8 @@ struct Inner {
     token: String,
     pending: Mutex<HashMap<u64, mpsc::Sender<String>>>,
     next: AtomicU64,
+    /// The web view let a hook time out and hasn't answered anything since.
+    stalled: AtomicBool,
 }
 
 /// The listening side, kept as managed state.
@@ -92,7 +98,7 @@ impl Bridge {
     pub fn start(emit: impl Fn(Request) + Send + Sync + 'static) -> Bridge {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok();
         let port = listener.as_ref().and_then(|l| l.local_addr().ok()).map_or(0, |a| a.port());
-        let inner = Arc::new(Inner { port, token: random_token(), pending: Mutex::default(), next: AtomicU64::new(0) });
+        let inner = Arc::new(Inner { port, token: random_token(), pending: Mutex::default(), next: AtomicU64::new(0), stalled: AtomicBool::new(false) });
         if let Some(listener) = listener {
             let inner = inner.clone();
             let emit = Arc::new(emit);
@@ -116,6 +122,8 @@ impl Bridge {
 
     /// Hands the web view's answer to the helper waiting for request `id`.
     pub fn reply(&self, id: u64, reply: String) {
+        // Any answer, even a late one, says the web view is awake.
+        self.inner.stalled.store(false, Ordering::Relaxed);
         if let Some(tx) = lock(&self.inner.pending).remove(&id) {
             let _ = tx.send(reply);
         }
@@ -139,6 +147,7 @@ fn serve(stream: TcpStream, inner: &Inner, emit: &dyn Fn(Request)) {
     let payload = req.get("payload").cloned().unwrap_or(Value::Null);
     let wait = match kind {
         "hook" if payload.get("hook_event_name").and_then(Value::as_str) == Some("PermissionRequest") => PERMISSION_WAIT,
+        "hook" if inner.stalled.load(Ordering::Relaxed) => HOOK_WAIT_STALLED,
         "hook" => HOOK_WAIT,
         "tool" => TOOL_WAIT,
         _ => return,
@@ -148,7 +157,15 @@ fn serve(stream: TcpStream, inner: &Inner, emit: &dyn Fn(Request)) {
     let (tx, rx) = mpsc::channel();
     lock(&inner.pending).insert(id, tx);
     emit(Request { id, session, kind: kind.to_string(), payload });
-    let reply = rx.recv_timeout(wait).unwrap_or_default();
+    let reply = match rx.recv_timeout(wait) {
+        Ok(reply) => reply,
+        Err(_) => {
+            if wait <= HOOK_WAIT {
+                inner.stalled.store(true, Ordering::Relaxed);
+            }
+            String::new()
+        }
+    };
     lock(&inner.pending).remove(&id);
     let mut stream = stream;
     // The reply is one line whatever the web view sent.
@@ -396,6 +413,27 @@ mod tests {
         // And nothing is listening on a port that's closed.
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         assert_eq!(request(free, b.token(), 1, "hook", &Value::Null, None), None);
+    }
+
+    #[test]
+    fn hooks_wait_less_while_the_web_view_is_not_answering() {
+        let (b, rx) = bridge();
+        let payload = json!({ "hook_event_name": "PreToolUse", "tool_name": "Edit" });
+        // As if one had just timed out.
+        b.inner.stalled.store(true, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        assert_eq!(request(b.port(), b.token(), 1, "hook", &payload, None).as_deref(), Some(""));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        // A late answer shows it's awake again: the next hook gets the full wait.
+        b.reply(rx.recv().unwrap().id, String::new());
+        let answering = b.clone();
+        let web_view = std::thread::spawn(move || {
+            let r = rx.recv().unwrap();
+            std::thread::sleep(HOOK_WAIT_STALLED * 3);
+            answering.reply(r.id, "late but in time".into());
+        });
+        assert_eq!(request(b.port(), b.token(), 1, "hook", &payload, None).as_deref(), Some("late but in time"));
+        web_view.join().unwrap();
     }
 
     #[test]

@@ -9,7 +9,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 use serde::Serialize;
 
@@ -83,44 +84,87 @@ fn toplevel(dir: &str) -> Result<String, String> {
     git(dir, &["rev-parse", "--show-toplevel"]).map(text)
 }
 
+/// Untracked files bigger than this are left out of snapshots: reading one takes
+/// seconds and a copy of it would land in `.git`.
+const BIG_FILE: u64 = if cfg!(test) { 64 * 1024 } else { 50 * 1024 * 1024 };
+/// At most this many are named to git as exceptions.
+const BIG_FILES_MAX: usize = 100;
+
+/// One snapshot at a time per work tree: they share its snapshot index.
+fn snapshot_lock(index: &Path) -> std::sync::Arc<Mutex<()>> {
+    static LOCKS: Mutex<Option<HashMap<PathBuf, std::sync::Arc<Mutex<()>>>>> = Mutex::new(None);
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.get_or_insert_with(HashMap::new).entry(index.to_path_buf()).or_default().clone()
+}
+
 /// A commit of the working tree as it is now. Its parent is HEAD (when there is one),
 /// so a diff against HEAD shows the uncommitted changes. Other sessions' worktrees,
 /// which Claude Code keeps inside the repository under `.claude/worktrees`, are left
 /// out: to git they'd look like embedded repositories.
-fn snapshot_commit(dir: &str, message: &str) -> Result<String, String> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let index = text(git(dir, &["rev-parse", "--git-path", "index"])?);
-    let index = if Path::new(&index).is_absolute() { PathBuf::from(index) } else { Path::new(dir).join(index) };
-    let tmp_dir = std::env::temp_dir().join("switchyard");
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-    let tmp = tmp_dir.join(format!("index-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    // Starting from the real index keeps this fast: only changed files are re-read.
-    if index.is_file() {
-        std::fs::copy(&index, &tmp).map_err(|e| e.to_string())?;
-    }
+///
+/// The index used is the snapshots' own, kept in the git folder between calls
+/// (`switchyard-index`, first copied from the real one). git then re-reads only the
+/// files whose size or time changed since the last snapshot, untracked ones included:
+/// with a copy of the real index every untracked file was read again each time.
+///
+/// `fixed` gives the commit a constant date, so the same files give the same commit:
+/// for snapshots made over and over just to compare (the forecast).
+fn snapshot_commit(dir: &str, message: &str, fixed: bool) -> Result<String, String> {
+    let git_path = |name: &str| -> Result<PathBuf, String> {
+        let p = text(git(dir, &["rev-parse", "--git-path", name])?);
+        Ok(if Path::new(&p).is_absolute() { PathBuf::from(p) } else { Path::new(dir).join(p) })
+    };
+    let kept = git_path("switchyard-index")?;
+    let lock = snapshot_lock(&kept);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let top = toplevel(dir)?;
     let with_index = |args: &[&str]| {
-        let mut cmd = git_command(dir, args);
-        cmd.env("GIT_INDEX_FILE", &tmp);
+        let mut cmd = git_command(&top, args);
+        cmd.env("GIT_INDEX_FILE", &kept);
         run_git(cmd)
     };
-    let result = (|| {
-        with_index(&["add", "-A", "--", ":/", ":(top,exclude).claude/worktrees"])?;
-        let tree = text(with_index(&["write-tree"])?);
-        let parent = resolve(dir, "HEAD");
-        let mut args = vec!["commit-tree", tree.as_str(), "-m", message];
-        if let Some(p) = &parent {
-            args.extend(["-p", p.as_str()]);
+    let add = || -> Result<(), String> {
+        if !kept.is_file() {
+            let index = git_path("index")?;
+            if index.is_file() {
+                std::fs::copy(&index, &kept).map_err(|e| e.to_string())?;
+            }
         }
-        let mut cmd = git_command(dir, &args);
-        // A fixed identity: this works where no user.name is configured.
-        for who in ["AUTHOR", "COMMITTER"] {
-            cmd.env(format!("GIT_{who}_NAME"), "Switchyard").env(format!("GIT_{who}_EMAIL"), "switchyard@localhost");
+        // Files not in a snapshot yet, which are about to be read in full.
+        let fresh = with_index(&["ls-files", "-o", "--exclude-standard", "-z"])?;
+        let mut args: Vec<String> = ["add", "-A", "--", ":/", ":(top,exclude).claude/worktrees"].map(String::from).to_vec();
+        args.extend(
+            fresh
+                .split(|&b| b == 0)
+                .filter(|r| !r.is_empty())
+                .filter_map(|r| std::str::from_utf8(r).ok())
+                .filter(|rel| std::fs::metadata(Path::new(&top).join(rel)).is_ok_and(|m| m.len() > BIG_FILE))
+                .take(BIG_FILES_MAX)
+                .map(|rel| format!(":(top,exclude,literal){rel}")),
+        );
+        with_index(&args.iter().map(String::as_str).collect::<Vec<_>>()).map(|_| ())
+    };
+    if add().is_err() {
+        // A damaged index, or a lock left by a run that was killed: start over once.
+        let _ = std::fs::remove_file(&kept);
+        let _ = std::fs::remove_file(kept.with_extension("lock"));
+        add()?;
+    }
+    let tree = text(with_index(&["write-tree"])?);
+    let parent = resolve(dir, "HEAD");
+    let mut args = vec!["commit-tree", tree.as_str(), "-m", message];
+    if let Some(p) = &parent {
+        args.extend(["-p", p.as_str()]);
+    }
+    let mut cmd = git_command(dir, &args);
+    // A fixed identity: this works where no user.name is configured.
+    for who in ["AUTHOR", "COMMITTER"] {
+        cmd.env(format!("GIT_{who}_NAME"), "Switchyard").env(format!("GIT_{who}_EMAIL"), "switchyard@localhost");
+        if fixed {
+            cmd.env(format!("GIT_{who}_DATE"), "1700000000 +0000");
         }
-        run_git(cmd).map(text)
-    })();
-    let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(tmp.with_extension("lock"));
-    result
+    }
+    run_git(cmd).map(text)
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -160,7 +204,7 @@ fn checkpoints(dir: &str, key: &str) -> Result<Vec<Checkpoint>, String> {
 fn store_snapshot(dir: &str, key: &str, label: &str) -> Result<Stored, String> {
     check_key(key)?;
     let label: String = label.lines().next().unwrap_or("").trim().chars().take(200).collect();
-    let sha = snapshot_commit(dir, if label.is_empty() { "Checkpoint" } else { &label })?;
+    let sha = snapshot_commit(dir, if label.is_empty() { "Checkpoint" } else { &label }, false)?;
     let existing = checkpoints(dir, key)?;
     let seq = existing.first().map_or(0, |c| c.seq) + 1;
     git(dir, &["update-ref", &format!("refs/switchyard/{key}/{seq:06}"), &sha])?;
@@ -226,7 +270,7 @@ fn changes_between(dir: &str, from: &str, to: &str) -> Result<Vec<Change>, Strin
 pub async fn git_changes_since(dir: String, sha: String) -> Result<ChangesSince, String> {
     blocking(move || {
         check_sha(&sha)?;
-        let head = snapshot_commit(&dir, "now")?;
+        let head = snapshot_commit(&dir, "now", true)?;
         let files = changes_between(&dir, &sha, &head)?;
         Ok(ChangesSince { head, files })
     })
@@ -354,16 +398,35 @@ fn forecast(dirs: &[String]) -> Vec<Conflict> {
     for (a, b) in pairs {
         for i in [a, b] {
             if let Some(t) = trees[i].as_mut().filter(|t| t.snapshot.is_none()) {
-                t.snapshot = snapshot_commit(&dirs[i], "forecast").ok();
+                t.snapshot = snapshot_commit(&dirs[i], "forecast", true).ok();
             }
         }
         let (Some(x), Some(y)) = (trees[a].as_ref().and_then(|t| t.snapshot.clone()), trees[b].as_ref().and_then(|t| t.snapshot.clone())) else { continue };
-        let Ok(res) = git_command(&dirs[a], &["merge-tree", "--write-tree", "--name-only", "--no-messages", &x, &y]).output() else { continue };
-        // 0: merges cleanly; 1: conflicts, named after the first line (the tree's id).
-        if res.status.code() != Some(1) {
-            continue;
-        }
-        let files: Vec<String> = String::from_utf8_lossy(&res.stdout).lines().skip(1).map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+        // The forecast runs every minute and mostly nothing has changed: the same two
+        // snapshots merge the same way.
+        /// Two snapshots, and the files that conflict between them.
+        type Merges = HashMap<(String, String), Vec<String>>;
+        static SEEN: Mutex<Option<Merges>> = Mutex::new(None);
+        let known = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&(x.clone(), y.clone())).cloned();
+        let files = match known {
+            Some(files) => files,
+            None => {
+                let Ok(res) = git_command(&dirs[a], &["merge-tree", "--write-tree", "--name-only", "--no-messages", &x, &y]).output() else { continue };
+                // 0: merges cleanly; 1: conflicts, named after the first line (the tree's id).
+                let files: Vec<String> = match res.status.code() {
+                    Some(0) => Vec::new(),
+                    Some(1) => String::from_utf8_lossy(&res.stdout).lines().skip(1).map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect(),
+                    _ => continue,
+                };
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let seen = seen.get_or_insert_with(HashMap::new);
+                if seen.len() >= 64 {
+                    seen.clear();
+                }
+                seen.insert((x, y), files.clone());
+                files
+            }
+        };
         if !files.is_empty() {
             out.push(Conflict { a, b, files });
         }
@@ -621,9 +684,62 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_keep_their_own_index_and_skip_huge_untracked_files() {
+        let (dir, d) = repo("kept-index");
+        std::fs::write(dir.join("notes.txt"), "untracked\n").unwrap();
+        std::fs::write(dir.join("dump.bin"), vec![7u8; BIG_FILE as usize + 1]).unwrap();
+        let first = snapshot_commit(&d, "x", true).unwrap();
+        let files = text(git(&d, &["ls-tree", "-r", "--name-only", &first]).unwrap());
+        assert!(files.contains("notes.txt") && !files.contains("dump.bin"), "{files}");
+        // The same files give the same commit, and nothing new in the repository.
+        assert_eq!(snapshot_commit(&d, "x", true).unwrap(), first);
+        // The real index never hears of it.
+        assert!(text(git(&d, &["status", "--porcelain"]).unwrap()).contains("?? notes.txt"));
+        // A commit made since (the kept index is behind HEAD) and a removed file are followed.
+        run(&dir, &["add", "notes.txt"]);
+        run(&dir, &["commit", "-q", "-m", "notes"]);
+        std::fs::remove_file(dir.join("notes.txt")).unwrap();
+        let later = snapshot_commit(&d, "x", true).unwrap();
+        assert!(!text(git(&d, &["ls-tree", "-r", "--name-only", &later]).unwrap()).contains("notes.txt"));
+        // A lock left behind by a run that was killed doesn't stop the next snapshot.
+        let kept = dir.join(".git/switchyard-index");
+        assert!(kept.is_file());
+        std::fs::write(dir.join(".git/switchyard-index.lock"), "").unwrap();
+        std::fs::write(dir.join("after.txt"), "after\n").unwrap();
+        let after = snapshot_commit(&d, "x", true).unwrap();
+        assert!(text(git(&d, &["ls-tree", "-r", "--name-only", &after]).unwrap()).contains("after.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `BENCH_DIR=<a repository> cargo test --release -- --ignored snapshot_speed --nocapture`
+    #[test]
+    #[ignore]
+    fn snapshot_speed() {
+        let Ok(d) = std::env::var("BENCH_DIR") else { return };
+        for round in 0..4 {
+            let t = std::time::Instant::now();
+            snapshot_commit(&d, "bench", true).unwrap();
+            println!("snapshot {round}: {} ms", t.elapsed().as_millis());
+        }
+        // The forecast over this folder and its work trees under .claude/worktrees.
+        let mut dirs = vec![d.clone()];
+        if let Ok(list) = std::fs::read_dir(Path::new(&d).join(".claude/worktrees")) {
+            dirs.extend(list.flatten().map(|e| e.path().to_string_lossy().into_owned()));
+        }
+        for round in 0..3 {
+            let t = std::time::Instant::now();
+            let found = forecast(&dirs);
+            println!("forecast {round} over {} folders: {} ms, {} clashes", dirs.len(), t.elapsed().as_millis(), found.len());
+        }
+        let t = std::time::Instant::now();
+        store_snapshot(&d, "bench", "checkpoint").unwrap();
+        println!("checkpoint: {} ms", t.elapsed().as_millis());
+    }
+
+    #[test]
     fn only_the_newest_checkpoints_are_kept() {
         let (dir, d) = repo("prune");
-        let sha = snapshot_commit(&d, "old").unwrap();
+        let sha = snapshot_commit(&d, "old", false).unwrap();
         for seq in 1..=KEEP + 2 {
             run(&dir, &["update-ref", &format!("refs/switchyard/k/{seq:06}"), &sha]);
         }
@@ -639,7 +755,7 @@ mod tests {
         let (dir, _) = repo("subfolder");
         std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
         let sub = dir.join("dir").to_string_lossy().into_owned();
-        let sha = snapshot_commit(&sub, "from a subfolder").unwrap();
+        let sha = snapshot_commit(&sub, "from a subfolder", false).unwrap();
         let files = text(git(&sub, &["ls-tree", "-r", "--full-tree", "--name-only", &sha]).unwrap());
         assert_eq!(files.lines().collect::<Vec<_>>(), [".gitignore", "a.txt", "dir/b.txt"]);
         assert_eq!(text(git(&sub, &["show", &format!("{sha}:a.txt")]).unwrap()), "changed");
@@ -651,7 +767,7 @@ mod tests {
         run(&empty, &["init", "-q"]);
         std::fs::write(empty.join("x"), "x\n").unwrap();
         let e = empty.to_string_lossy().into_owned();
-        let sha = snapshot_commit(&e, "no commits yet").unwrap();
+        let sha = snapshot_commit(&e, "no commits yet", false).unwrap();
         assert_eq!(text(git(&e, &["ls-tree", "--name-only", &sha]).unwrap()), "x");
         let _ = std::fs::remove_dir_all(&empty);
     }
@@ -692,7 +808,7 @@ mod tests {
         assert!(block_on(git_worktree_add(d.clone(), "../x".into(), None)).is_err());
 
         // The main work tree's snapshots don't swallow the worktrees inside it.
-        let snap = snapshot_commit(&d, "main").unwrap();
+        let snap = snapshot_commit(&d, "main", false).unwrap();
         assert!(!text(git(&d, &["ls-tree", "-r", "--name-only", &snap]).unwrap()).contains("worktrees"));
 
         // Both change the same line (uncommitted); a third folder is unrelated.

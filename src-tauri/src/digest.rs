@@ -153,6 +153,18 @@ pub async fn conversation_digest(cwd: String, id: String, since_ms: u64) -> Dige
 mod tests {
     use super::*;
 
+    /// `BENCH_FILE=<a transcript> cargo test --release -- --ignored digest_speed --nocapture`
+    #[test]
+    #[ignore]
+    fn digest_speed() {
+        let Ok(f) = std::env::var("BENCH_FILE") else { return };
+        for since in [0, u64::MAX / 2] {
+            let t = std::time::Instant::now();
+            let d = digest_of(Path::new(&f), since);
+            println!("since {since}: {} ms, {} tool calls", t.elapsed().as_millis(), d.tools);
+        }
+    }
+
     #[test]
     fn reads_iso_times() {
         assert_eq!(parse_iso_ms("1970-01-01T00:00:00Z"), Some(0));
