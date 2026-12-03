@@ -251,8 +251,37 @@ arguments, Switchyard leaves it alone and that session runs without these featur
 ## Layout
 
 ```
-src/main.ts            UI: tabs, dialogs, xterm.js sessions
-src/features.ts        inbox, queue, race, merge train, conductor, board, crews, checkpoints, watchdog
+src/main.ts            UI: tabs, layouts, the new-session dialog, xterm.js sessions
+src/ui.ts              what main.ts and its panels share: DOM helpers, the store, session names
+src/settings.ts        the stored settings and their dialog
+src/changes.ts         changes panel: diffs, checkpoints, review comments, commit and push
+src/documents.ts       documents panel: plans, markdown files, artifact previews
+src/docs.ts            its plain functions: document names, markdown rendering, to-do summary
+src/todos.ts           to-do popover
+src/limits.ts          plan usage limits: bars, rings and the details card
+src/search.ts          search in a terminal
+src/broadcast.ts       one prompt to several sessions
+src/sessionDialog.ts   a session's name and colour
+src/history.ts         conversation history of every project
+src/palette.ts         command palette dialog
+src/updater.ts         update check, download and restart
+src/yard/index.ts      the yard: sets up the features below, and what main.ts calls
+src/yard/types.ts      what main.ts provides, and what the features share
+src/yard/core.ts       helpers, per-session state, the popover
+src/yard/chips.ts      chips on a pane's header
+src/yard/queue.ts      prompt queue
+src/yard/chains.ts     after a turn: the project's check, a reviewer
+src/yard/bridge.ts     hooks (interlocking, checkpoints, permission requests) and the conductor's tools
+src/yard/inbox.ts      permission prompt, always-allow rules, inbox
+src/yard/forecast.ts   conflict forecast
+src/yard/project.ts    per-project settings, work tree setup
+src/yard/race.ts       race
+src/yard/train.ts      merge train
+src/yard/watchdog.ts   stuck, looping, nearly out of context
+src/yard/away.ts       "while you were away", standup
+src/yard/board.ts      board, GitHub issues
+src/yard/crews.ts      crews
+src/yard/palette.ts    the yard's palette commands
 src/yard.ts            their rules as plain functions: permission rules, interlocking, limit pace
 src/style.css
 src-tauri/src/pty.rs   PTY spawn / write / resize / kill, flow control, `claude --version`
