@@ -1776,3 +1776,12 @@ dialog textarea.mono { font-family: var(--mono); font-size: 12px; }
 .hunk-revert:hover { color: var(--text); border-color: var(--border-hover); }
 .lp-pace { color: var(--warn-text); font-size: 11.5px; }
 #train-dialog .toggle { margin-bottom: 14px; }
+.in-rule-form { display: grid; grid-template-columns: 90px minmax(0, 1fr) auto auto; gap: 6px; margin: 8px 0 4px; }
+.in-rule-form input { min-width: 0; padding: 5px 8px; font-size: 12px; }
+.in-rule-form .select { font-size: 12px; padding: 4px 24px 4px 8px; }
+#in-rule-hint:empty { display: none; }
+#in-rule-hint { color: var(--bad); display: block; }
+/* The app's own ".empty" (the start screen) fills its parent: not these. */
+.in-list li.empty, .tr-list li.empty { position: static; inset: auto; }
+.in-rule-form { align-items: center; }
+.in-rule-form .btn { height: 32px; }

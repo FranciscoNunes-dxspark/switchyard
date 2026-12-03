@@ -382,6 +382,16 @@
       <details class="in-rules">
         <summary id="in-rules-count"></summary>
         <ul id="in-rules-list"></ul>
+        <form id="in-rule-form" class="in-rule-form">
+          <input id="in-rule-tool" value="Bash" placeholder="Tool" spellcheck="false" autocomplete="off" aria-label="Tool" />
+          <input id="in-rule-pattern" class="mono" placeholder="npm run *   (other tools: a path, or empty for any)" spellcheck="false" autocomplete="off" aria-label="Command or path" />
+          <select id="in-rule-scope" class="select" aria-label="Where it applies">
+            <option id="in-rule-here" value="here"></option>
+            <option value="">Everywhere</option>
+          </select>
+          <button class="btn small">Add rule</button>
+        </form>
+        <span id="in-rule-hint" class="hint"></span>
         <span class="hint">A rule answers a permission request before you're asked, in every session of its project. "Always" on a request adds one.</span>
       </details>
       <menu>

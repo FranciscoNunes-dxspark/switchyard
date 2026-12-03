@@ -75,6 +75,7 @@ pub fn run() {
             tasks::gh_issues,
             yard::git_snapshot,
             yard::git_checkpoints,
+            yard::git_drop_checkpoints,
             yard::git_changes_since,
             yard::git_diff_since,
             yard::git_rollback,

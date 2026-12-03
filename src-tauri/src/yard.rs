@@ -226,6 +226,19 @@ pub async fn git_snapshot(dir: String, key: String, label: String) -> Result<Sto
     blocking(move || store_snapshot(&dir, &key, &label)).await
 }
 
+/// Forgets every checkpoint kept under `key`: its session was closed for good.
+#[tauri::command]
+pub async fn git_drop_checkpoints(dir: String, key: String) -> Result<(), String> {
+    blocking(move || {
+        check_key(&key)?;
+        for c in checkpoints(&dir, &key)? {
+            let _ = git(&dir, &["update-ref", "-d", &format!("refs/switchyard/{key}/{:06}", c.seq)]);
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// The checkpoints kept under `key`, newest first.
 #[tauri::command]
 pub async fn git_checkpoints(dir: String, key: String) -> Result<Vec<Checkpoint>, String> {
@@ -335,15 +348,19 @@ pub async fn git_rollback(dir: String, key: String, sha: String) -> Result<Store
 pub async fn git_revert_hunk(dir: String, patch: String) -> Result<(), String> {
     blocking(move || {
         let patch = if patch.ends_with('\n') { patch } else { patch + "\n" };
-        git_stdin(&dir, &["apply", "-R", "--whitespace=nowarn", "-"], patch.as_bytes()).map(|_| ())
+        // From the top folder: run from a subfolder, git skips files outside it without a word.
+        git_stdin(&toplevel(&dir)?, &["apply", "-R", "--whitespace=nowarn", "-"], patch.as_bytes()).map(|_| ())
     })
     .await
 }
 
 /// Throws away the changes to one file: back to HEAD's version, or gone if it's new.
+/// `path` is as the changes panel lists it: relative to the repository's top folder,
+/// which isn't `dir` when the session runs in a subfolder.
 #[tauri::command]
 pub async fn git_discard_file(dir: String, path: String, untracked: bool) -> Result<(), String> {
     blocking(move || {
+        let dir = toplevel(&dir)?;
         let full = inside(&dir, &path)?;
         if untracked {
             return std::fs::remove_file(&full).map_err(|e| e.to_string());
@@ -794,6 +811,24 @@ mod tests {
         assert!(!dir.join("staged.txt").exists());
         assert!(text(git(&d, &["status", "--porcelain"]).unwrap()).is_empty());
         assert!(block_on(git_discard_file(d.clone(), "../outside".into(), true)).is_err());
+
+        // A session in a subfolder: the panel's paths are still from the top folder.
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "changed again\n").unwrap();
+        let sub = dir.join("sub").to_string_lossy().into_owned();
+        let diff = text(git(&d, &["diff", "--", "a.txt"]).unwrap());
+        block_on(git_revert_hunk(sub.clone(), diff)).unwrap();
+        assert!(text(git(&d, &["status", "--porcelain"]).unwrap()).is_empty(), "the hunk outside the subfolder was reverted");
+        std::fs::write(dir.join("a.txt"), "changed again\n").unwrap();
+        block_on(git_discard_file(sub, "a.txt".into(), false)).unwrap();
+        assert!(text(git(&d, &["status", "--porcelain"]).unwrap()).is_empty());
+
+        // Closing a session forgets its checkpoints, and only its own.
+        block_on(git_snapshot(d.clone(), "mine".into(), "x".into())).unwrap();
+        block_on(git_snapshot(d.clone(), "theirs".into(), "x".into())).unwrap();
+        block_on(git_drop_checkpoints(d.clone(), "mine".into())).unwrap();
+        assert!(block_on(git_checkpoints(d.clone(), "mine".into())).unwrap().is_empty());
+        assert_eq!(block_on(git_checkpoints(d.clone(), "theirs".into())).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

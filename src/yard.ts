@@ -121,6 +121,98 @@ export function editRefusal(file: string, dir: string, territory: string | undef
   return null;
 }
 
+/** Splits a shell command into its simple commands' words (quotes removed). */
+function shellWords(cmd: string): string[][] {
+  const out: string[][] = [[]];
+  let word = "";
+  let has = false;
+  let quote = "";
+  const end = () => {
+    if (has) out[out.length - 1].push(word);
+    word = "";
+    has = false;
+  };
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (quote) {
+      if (c === quote) quote = "";
+      else if (c === "\\" && quote === '"' && i + 1 < cmd.length) word += cmd[++i];
+      else word += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      has = true;
+    } else if (c === "\\" && i + 1 < cmd.length) {
+      word += cmd[++i];
+      has = true;
+    } else if (/\s/.test(c)) {
+      end();
+      if (c === "\n") out.push([]);
+    } else if (c === ";" || c === "|" || c === "&" || c === "(" || c === ")") {
+      // "2>&1" and ">&2" are redirections, not the end of a command.
+      if (c === "&" && (word.endsWith(">") || cmd[i + 1] === ">")) {
+        word += c;
+        continue;
+      }
+      end();
+      out.push([]);
+    } else {
+      word += c;
+      has = true;
+    }
+  }
+  end();
+  return out.filter((w) => w.length);
+}
+
+const plainPath = (w: string) => !!w && !/[$*?`{}~]/.test(w) && !w.startsWith("/dev/") && !w.startsWith("&");
+
+/**
+ * The files a shell command would write, as far as its text says: where output is
+ * redirected, and what `sed -i`, `perl -i`, `tee`, `rm`, `mv`, `cp`, `touch`, `truncate`
+ * and `git checkout --` / `restore` / `rm` / `mv` are pointed at. It's a reading of the
+ * command, not a guarantee: a script's own writes, variables and globs aren't seen.
+ */
+export function shellWrites(cmd: string): string[] {
+  const out = new Set<string>();
+  for (const all of shellWords(cmd)) {
+    const words: string[] = [];
+    for (let i = 0; i < all.length; i++) {
+      const m = /^\d*>>?(.*)$/.exec(all[i]);
+      if (!m) words.push(all[i]);
+      else {
+        const target = m[1] || all[++i] || "";
+        if (plainPath(target)) out.add(target);
+      }
+    }
+    // "FOO=1 sudo sed …": the command is the first word that isn't a setting or a wrapper.
+    let at = 0;
+    while (at < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at]) || ["sudo", "command", "env", "nice", "time", "xargs"].includes(words[at]))) at++;
+    const name = (words[at] ?? "").split("/").pop()!;
+    const rest = words.slice(at + 1);
+    const flags = rest.filter((w) => w.startsWith("-"));
+    const args = rest.filter((w) => !w.startsWith("-"));
+    let files: string[] = [];
+    if (name === "sed" || name === "perl") {
+      const inPlace = flags.some((f) => (name === "sed" ? /^-[a-zA-Z]*i|^--in-place/.test(f) : /^-[a-zA-Z]*i/.test(f)));
+      // Without -e the first word is the script, with it each -e is followed by one.
+      if (inPlace) {
+        const scripts = new Set<number>();
+        rest.forEach((w, i) => (w === "-e" || w === "-f" || w === "--expression") && scripts.add(i + 1));
+        const named = rest.filter((w, i) => !w.startsWith("-") && !scripts.has(i));
+        files = scripts.size ? named : named.slice(1);
+      }
+    } else if (["tee", "rm", "mv", "touch", "truncate", "unlink"].includes(name)) files = args;
+    else if (name === "cp") files = args.slice(-1);
+    else if (name === "git") {
+      const sub = args[0];
+      if (sub === "restore" || sub === "rm" || sub === "mv") files = args.slice(1);
+      else if (sub === "checkout" && rest.includes("--")) files = rest.slice(rest.indexOf("--") + 1);
+    }
+    for (const f of files) if (plainPath(f)) out.add(f);
+  }
+  return [...out];
+}
+
 // ---------- plan limits: pace ----------
 
 export interface LimitSample {

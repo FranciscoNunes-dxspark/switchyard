@@ -38,7 +38,9 @@ import {
   matchRule,
   normalPath,
   permissionReply,
+  relativeTo,
   ruleFor,
+  shellWrites,
   ruleLabel,
   slug,
   stamp,
@@ -764,22 +766,25 @@ export function initYard(host: Host): Yard {
             s.flagAttention("ran the same command 5 times", x.warn.loop);
             renderChips(s);
           }
-          return "";
-        }
-        if (!EDIT_TOOLS.includes(tool)) return "";
-        const file = toolSubject(tool, input);
-        if (!file) return "";
+        } else if (!EDIT_TOOLS.includes(tool)) return "";
+        // The files it's about to change: the tool's own, or what a shell command's text names.
+        const files = tool === "Bash" ? shellWrites(toolSubject(tool, input)) : [toolSubject(tool, input)].filter(Boolean);
+        if (!files.length) return "";
         const cwd = typeof p.cwd === "string" ? p.cwd : host.dir(s);
-        const path = normalPath(file, cwd);
+        const paths = files.map((f) => normalPath(f, cwd));
         const others = host.interlock()
           ? host.sessions.filter((o) => o !== s).map((o) => ({ name: host.name(o), busy: X(o).inTurn, held: X(o).held }))
           : [];
-        const refusal = editRefusal(path, host.dir(s), s.opts.territory, others);
-        if (refusal) {
-          host.toast(s.el, `Held back an edit to ${basename(path)}`);
-          return denyToolReply(refusal);
+        for (const path of paths) {
+          // A command may write its scratch files anywhere outside the project.
+          const scratch = tool === "Bash" && relativeTo(path, host.dir(s)) == null;
+          const refusal = editRefusal(path, host.dir(s), scratch ? undefined : s.opts.territory, others);
+          if (refusal) {
+            host.toast(s.el, `Held back ${tool === "Bash" ? "a command that changes" : "an edit to"} ${basename(path)}`);
+            return denyToolReply(refusal);
+          }
         }
-        x.held.add(path);
+        for (const path of paths) x.held.add(path);
         return "";
       }
       case "PermissionRequest": {
@@ -941,7 +946,34 @@ export function initYard(host: Host): Yard {
         return li;
       }),
     );
+    const cwd = (host.active() ?? host.sessions[0])?.opts.cwd;
+    const here = $<HTMLOptionElement>("#in-rule-here");
+    here.hidden = !cwd;
+    here.textContent = cwd ? `Only in ${basename(cwd)}` : "";
+    if (!cwd) $<HTMLSelectElement>("#in-rule-scope").value = "";
   }
+
+  // A rule written by hand: a tool, and for Bash a command or a prefix ("npm run *").
+  $<HTMLFormElement>("#in-rule-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const tool = $<HTMLInputElement>("#in-rule-tool").value.trim();
+    const input = $<HTMLInputElement>("#in-rule-pattern");
+    const pattern = input.value.trim() || "*";
+    const hint = $("#in-rule-hint");
+    hint.textContent = !tool ? "Name the tool: Bash, Edit, WebFetch…" : tool === "Bash" && pattern === "*" ? "For Bash, give the command, or the start of it followed by *." : "";
+    if (hint.textContent) return;
+    const cwd = $<HTMLSelectElement>("#in-rule-scope").value ? (host.active() ?? host.sessions[0])?.opts.cwd : undefined;
+    const rule: Rule = { tool, pattern, ...(cwd ? { cwd } : {}) };
+    store.set("rules", [...rules().filter((r) => !(r.tool === rule.tool && r.pattern === rule.pattern && r.cwd === rule.cwd)), rule]);
+    input.value = "";
+    renderRules();
+    // Requests already waiting that the new rule covers are answered.
+    for (const s of host.sessions) {
+      const perm = X(s).perm;
+      if (perm && matchRule([rule], perm.tool, perm.input, s.opts.cwd)) answerPermission(s, "allow");
+    }
+    renderInbox();
+  });
 
   function inboxAct(it: Item, what: Answer | "dismiss" | "open") {
     if (what === "open") {
@@ -969,7 +1001,7 @@ export function initYard(host: Host): Yard {
   }
 
   inboxDlg.addEventListener("keydown", (e) => {
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement).matches("input, select")) return;
     const items = inboxItems();
     const it = items[inboxPick];
     const k = e.key.toLowerCase();
@@ -1005,7 +1037,7 @@ export function initYard(host: Host): Yard {
 
   /** Finds sessions in different work trees of one repository that changed the same lines. */
   async function forecast() {
-    if (forecasting || document.hidden) return;
+    if (forecasting) return;
     const list = host.sessions.filter((s) => s.running && !s.opts.landed);
     const dirs = [...new Set(list.map((s) => host.dir(s)))];
     const before = new Map(host.sessions.map((s) => [s, JSON.stringify(X(s).clashes.map((c) => [c.other.uid, c.files]))]));
@@ -1908,6 +1940,8 @@ export function initYard(host: Host): Yard {
         }
       }
       if (popAnchor && s.el.contains(popAnchor)) closePop();
+      // Its checkpoints go with it: nothing could roll back to them any more.
+      if (s.opts.ck) void call("git_drop_checkpoints", { dir: s.opts.cwd, key: s.opts.ck });
       refreshViews();
     },
     onActivate(s) {
