@@ -21,6 +21,17 @@ export const dirOf = (o: LaunchOptions) => o.workdir ?? o.cwd;
 export const displayName = (o: LaunchOptions) =>
   o.name?.trim() || (o.worktree ? `${basename(o.cwd)} · ${o.worktree}` : basename(o.cwd));
 
+export const SESSION_COLORS: Record<string, string> = {
+  red: "#e5736a",
+  orange: "#e0975a",
+  yellow: "#e0b86b",
+  green: "#8fbf7f",
+  teal: "#70c0b1",
+  blue: "#7aa6da",
+  purple: "#c397d8",
+  pink: "#e58fb5",
+};
+
 export interface Conversation {
   id: string;
   title: string;

@@ -15,16 +15,19 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
+import { initBroadcast, openBroadcast } from "./broadcast";
 import { changesOpen, initChanges, scheduleChangesRefresh, toggleChanges } from "./changes";
 import { type Doc, type Todo, todoSummary, docKey } from "./docs";
 import { docsFor, docsOpen, initDocuments, refreshDocView, renderDocs, toggleDocs, toggleDocsWide } from "./documents";
 import { initHistory, openHistory } from "./history";
 import { type RateLimits, initLimits, limits, noteLimits } from "./limits";
 import { type PaletteItem, initPalette, openPalette } from "./palette";
+import { closeSearch, initSearch, moveSearchTo, openSearch, searchBar, searchHome } from "./search";
+import { initSessionDialog, openSessionDialog } from "./sessionDialog";
 import { type ThemePref, fontPx, initSettings, openSettings, settings, termFont } from "./settings";
-import { SEARCH_DECORATIONS, TERMINAL_THEMES, type ThemeName } from "./themes";
+import { TERMINAL_THEMES, type ThemeName } from "./themes";
 import { initTodoPop, renderTodoPop, todoPopFor, toggleTodoPop } from "./todos";
-import { $, type Conversation, type WorktreeInfo, askToConfirm, basename, dirOf, displayName, getSegment, icon, isMac, isWindows, setSegment, store, timeAgo, toast } from "./ui";
+import { $, type Conversation, type WorktreeInfo, SESSION_COLORS, askToConfirm, basename, dirOf, displayName, getSegment, icon, isMac, isWindows, setSegment, store, timeAgo, toast } from "./ui";
 import { initUpdater, lookForUpdate } from "./updater";
 import { type ConversationMode, type Host, type LaunchOptions, type Sess, type Yard, initYard } from "./yard/index";
 
@@ -32,17 +35,6 @@ import { type ConversationMode, type Host, type LaunchOptions, type Sess, type Y
 
 /** The yard's features (src/yard/); set up before any session exists. */
 let yard: Yard;
-
-const SESSION_COLORS: Record<string, string> = {
-  red: "#e5736a",
-  orange: "#e0975a",
-  yellow: "#e0b86b",
-  green: "#8fbf7f",
-  teal: "#70c0b1",
-  blue: "#7aa6da",
-  purple: "#c397d8",
-  pink: "#e58fb5",
-};
 
 type SavedLaunch = Omit<LaunchOptions, "cwd" | "resumeId" | "resumeTitle"> & { continueLast?: boolean };
 let lastLaunch: SavedLaunch = store.get<SavedLaunch>("lastLaunch", {
@@ -1414,66 +1406,9 @@ setInterval(() => {
 }, 4000);
 document.addEventListener("visibilitychange", () => !document.hidden && sessions.forEach((s) => void refreshBranch(s)));
 
-// ---------- search ----------
+// ---------- search (src/search.ts) ----------
 
-const searchInput = $<HTMLInputElement>("#search-input");
-const searchBar = $("#searchbar");
-/** Where the search bar lives while no pane holds it. */
-const searchHome = searchBar.parentElement!;
-
-function openSearch() {
-  if (!active) return;
-  const bar = searchBar;
-  active.el.appendChild(bar);
-  bar.hidden = false;
-  const sel = active.term.getSelection();
-  if (sel && !sel.includes("\n")) searchInput.value = sel;
-  searchInput.select();
-  searchInput.focus();
-  if (searchInput.value) runSearch(true, true);
-}
-
-function closeSearch() {
-  searchBar.hidden = true;
-  $("#search-count").textContent = "";
-  active?.search.clearDecorations();
-  active?.term.clearSelection();
-  active?.term.focus();
-}
-
-function moveSearchTo(s: Session, prev: Session | null) {
-  prev?.search.clearDecorations();
-  s.el.appendChild(searchBar);
-  runSearch(true, true);
-}
-
-function runSearch(forward: boolean, incremental = false) {
-  if (!active) return;
-  const q = searchInput.value;
-  if (!q) {
-    active.search.clearDecorations();
-    $("#search-count").textContent = "";
-    return;
-  }
-  const opts = { decorations: SEARCH_DECORATIONS[resolvedTheme()], incremental };
-  if (forward) active.search.findNext(q, opts);
-  else active.search.findPrevious(q, opts);
-}
-
-searchInput.addEventListener("input", () => runSearch(true, true));
-searchInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") {
-    e.preventDefault();
-    runSearch(!e.shiftKey);
-  } else if (e.key === "Escape") {
-    e.preventDefault();
-    closeSearch();
-  }
-});
-$("#search-next").addEventListener("click", () => runSearch(true));
-$("#search-prev").addEventListener("click", () => runSearch(false));
-$("#search-close").addEventListener("click", closeSearch);
-$("#tb-search").addEventListener("click", openSearch);
+initSearch({ active: () => active, resolvedTheme });
 
 // ---------- empty state ----------
 
@@ -1786,89 +1721,10 @@ initTodoPop();
 
 initDocuments({ sessions, active: () => active, changesOpen, toggleChanges });
 
-// ---------- broadcast ----------
+// ---------- broadcast (src/broadcast.ts), session name & colour (src/sessionDialog.ts) ----------
 
-function openBroadcast() {
-  const list = $("#bc-sessions");
-  list.innerHTML = "";
-  const running = sessions.filter((s) => s.running);
-  for (const s of sessions) {
-    const label = document.createElement("label");
-    label.className = "bc-item";
-    label.innerHTML = `<input type="checkbox" /><span class="dot"></span><span class="bc-name"></span><span class="bc-path"></span>`;
-    const box = label.querySelector("input")!;
-    box.checked = s.running;
-    box.disabled = !s.running;
-    box.dataset.idx = String(sessions.indexOf(s));
-    label.querySelector(".bc-name")!.textContent = displayName(s.opts);
-    label.querySelector(".bc-path")!.textContent = s.running ? dirOf(s.opts) : "not running";
-    if (s.state) label.dataset.state = s.state;
-    list.appendChild(label);
-  }
-  $("#bc-hint").textContent = running.length ? "" : "No running sessions.";
-  const dlg = $<HTMLDialogElement>("#broadcast-dialog");
-  dlg.returnValue = "";
-  dlg.showModal();
-  $<HTMLTextAreaElement>("#bc-text").focus();
-}
-
-$<HTMLTextAreaElement>("#bc-text").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-    e.preventDefault();
-    $<HTMLFormElement>("#broadcast-form").requestSubmit($("#broadcast-form button.primary"));
-  }
-});
-
-$<HTMLDialogElement>("#broadcast-dialog").addEventListener("close", () => {
-  const dlg = $<HTMLDialogElement>("#broadcast-dialog");
-  if (dlg.returnValue !== "ok") return;
-  const text = $<HTMLTextAreaElement>("#bc-text").value;
-  if (!text.trim()) return;
-  const targets = [...document.querySelectorAll<HTMLInputElement>("#bc-sessions input:checked")]
-    .map((b) => sessions[Number(b.dataset.idx)])
-    .filter((s) => s?.running);
-  for (const s of targets) s.sendPrompt(text);
-  $<HTMLTextAreaElement>("#bc-text").value = "";
-  if (active) toast(active.el, `Sent to ${targets.length} session${targets.length === 1 ? "" : "s"}`);
-});
-
-// ---------- session name & colour ----------
-
-let editing: Session | null = null;
-
-function openSessionDialog(s: Session) {
-  editing = s;
-  $<HTMLInputElement>("#ss-name").value = s.opts.name ?? "";
-  $<HTMLInputElement>("#ss-name").placeholder = displayName({ ...s.opts, name: undefined });
-  $("#ss-path").textContent = dirOf(s.opts);
-  const sw = $("#ss-colors");
-  sw.innerHTML = "";
-  for (const key of ["", ...Object.keys(SESSION_COLORS)]) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "swatch" + ((s.opts.color ?? "") === key ? " on" : "");
-    b.dataset.v = key;
-    b.title = key ? key[0].toUpperCase() + key.slice(1) : "No colour";
-    if (key) b.style.background = SESSION_COLORS[key];
-    b.addEventListener("click", () => sw.querySelectorAll(".swatch").forEach((x) => x.classList.toggle("on", x === b)));
-    sw.appendChild(b);
-  }
-  const dlg = $<HTMLDialogElement>("#session-dialog");
-  dlg.returnValue = "";
-  dlg.showModal();
-  $<HTMLInputElement>("#ss-name").select();
-}
-
-$<HTMLDialogElement>("#session-dialog").addEventListener("close", () => {
-  const s = editing;
-  editing = null;
-  if (!s || $<HTMLDialogElement>("#session-dialog").returnValue !== "ok") return;
-  const name = $<HTMLInputElement>("#ss-name").value.trim();
-  s.opts.name = name || undefined;
-  s.opts.color = $("#ss-colors").querySelector<HTMLButtonElement>(".swatch.on")?.dataset.v || undefined;
-  s.applyIdentity();
-  saveWorkspace();
-});
+initBroadcast({ sessions, active: () => active });
+initSessionDialog(saveWorkspace);
 
 // ---------- reordering tabs by dragging ----------
 // (Pointer-based: the web view's own drag and drop is taken by file drops.)
