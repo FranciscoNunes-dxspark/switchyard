@@ -152,11 +152,11 @@ fn serve(stream: TcpStream, inner: &Inner, emit: &dyn Fn(Request)) {
     };
     let session = req.get("session").and_then(Value::as_u64).unwrap_or(0) as u32;
     let id = inner.next.fetch_add(1, Ordering::Relaxed) + 1;
-    // Only a tool call about to happen and a permission request can be answered. The
-    // rest (a prompt sent, a tool finished, a turn ended) is news: passed on, and Claude
-    // isn't kept waiting for a reply nobody will give.
+    // A tool call about to happen and a permission request can be answered, and a prompt
+    // waits for its checkpoint. The rest (a tool finished, a turn ended) is news: passed
+    // on, and Claude isn't kept waiting for a reply nobody will give.
     let event = payload.get("hook_event_name").and_then(Value::as_str).unwrap_or("");
-    if kind == "hook" && !matches!(event, "PreToolUse" | "PermissionRequest") {
+    if kind == "hook" && !matches!(event, "PreToolUse" | "PermissionRequest" | "UserPromptSubmit") {
         emit(Request { id, session, kind: kind.to_string(), payload });
         let mut stream = stream;
         let _ = stream.write_all(b"\n");
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(reply.as_deref(), Some(""));
         assert!(t.elapsed() >= HOOK_WAIT && t.elapsed() < HOOK_WAIT + Duration::from_secs(3), "{:?}", t.elapsed());
         // News that can't be answered isn't waited for at all, even with nobody listening.
-        for event in ["Stop", "PostToolUse", "UserPromptSubmit"] {
+        for event in ["Stop", "PostToolUse"] {
             let t = std::time::Instant::now();
             assert_eq!(request(b.port(), b.token(), 1, "hook", &json!({ "hook_event_name": event }), None).as_deref(), Some(""));
             assert!(t.elapsed() < Duration::from_secs(1), "{event}: {:?}", t.elapsed());

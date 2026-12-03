@@ -132,7 +132,12 @@ fn snapshot_commit(dir: &str, message: &str, fixed: bool) -> Result<String, Stri
         }
         // Files not in a snapshot yet, which are about to be read in full.
         let fresh = with_index(&["ls-files", "-o", "--exclude-standard", "-z"])?;
-        let mut args: Vec<String> = ["add", "-A", "--", ":/", ":(top,exclude).claude/worktrees"].map(String::from).to_vec();
+        let mut args: Vec<String> = ["add", "-A", "--", ":/"].map(String::from).to_vec();
+        // Naming a path that's ignored anyway makes `git add` refuse the lot, and many
+        // projects ignore `.claude`: the exception is only spelled out where it's needed.
+        if git(&top, &["check-ignore", "-q", ".claude/worktrees"]).is_err() {
+            args.push(":(top,exclude).claude/worktrees".into());
+        }
         args.extend(
             fresh
                 .split(|&b| b == 0)
@@ -710,6 +715,16 @@ mod tests {
         assert!(files.contains("notes.txt") && !files.contains("dump.bin"), "{files}");
         // The same files give the same commit, and nothing new in the repository.
         assert_eq!(snapshot_commit(&d, "x", true).unwrap(), first);
+        // A project that ignores .claude (most do) is snapshotted all the same.
+        std::fs::write(dir.join(".gitignore"), ".claude/\n").unwrap();
+        std::fs::create_dir_all(dir.join(".claude/worktrees/x")).unwrap();
+        std::fs::write(dir.join(".claude/worktrees/x/file"), "theirs\n").unwrap();
+        let ignoring = snapshot_commit(&d, "x", true).unwrap();
+        let files = text(git(&d, &["ls-tree", "-r", "--name-only", &ignoring]).unwrap());
+        assert!(files.contains(".gitignore") && !files.contains(".claude"), "{files}");
+        std::fs::remove_file(dir.join(".gitignore")).unwrap();
+        let first = snapshot_commit(&d, "x", true).unwrap();
+        assert!(!text(git(&d, &["ls-tree", "-r", "--name-only", &first]).unwrap()).contains(".claude"));
         // The real index never hears of it.
         assert!(text(git(&d, &["status", "--porcelain"]).unwrap()).contains("?? notes.txt"));
         // A commit made since (the kept index is behind HEAD) and a removed file are followed.

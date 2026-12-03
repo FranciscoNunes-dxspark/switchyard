@@ -139,6 +139,15 @@ state (each one fails on the code before its fix), and the features above driven
 the events Claude Code's hooks send. `node tests/ui.mjs "merge train"` runs the scenarios
 whose name contains that text; `SHOTS=<folder>` saves screenshots along the way.
 
+`npm run test:app` (Linux) drives the built app itself: the real window under WebDriver, on a
+virtual display, in a throwaway git repository, with a stand-in for `claude`
+(`tests/app/stub-claude.mjs`) that runs the app's real hooks and follows prompts as small scripts.
+It covers what the scripted backend can't: the hook helper and bridge, checkpoints, interlocking,
+the inbox, the queue, the conflict forecast, the merge train and a race, against real git. It needs
+`npx tauri build --no-bundle` first, plus `tauri-driver` (`cargo install tauri-driver`), WebKit's
+driver and `xvfb` (`apt install webkit2gtk-driver xvfb`). `REAL=1 npm run test:app` uses your real,
+signed-in Claude Code instead for one permission round trip (it spends a little of your plan).
+
 `node tests/perf.mjs` prints how much work the web view does with 8 sessions (idle, terminal
 output, state changes, hook events). For the backend,
 `BENCH_DIR=<a repository> cargo test --release -- --ignored snapshot_speed --nocapture` times

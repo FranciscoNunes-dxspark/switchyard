@@ -667,6 +667,8 @@ export function initYard(host: Host): Yard {
     x.held.clear();
     for (const w of x.waiters.splice(0)) w();
     void afterTurn(s);
+    // What it just changed may now clash with another work tree.
+    scheduleForecast(2000);
   }
 
   async function afterTurn(s: Sess) {
@@ -759,9 +761,9 @@ export function initYard(host: Host): Yard {
         }
         if (!x.auto) x.tries = 0;
         x.auto = false;
-        // The files as they are before this prompt changes them.
-        void snapshot(s, typeof p.prompt === "string" ? p.prompt : "Prompt");
-        return "";
+        // The files as they are before this prompt changes them: Claude is held until
+        // the checkpoint is taken (a moment; three seconds at most on a huge project).
+        return Promise.race([snapshot(s, typeof p.prompt === "string" ? p.prompt : "Prompt").catch(() => {}), sleep(3000)]).then(() => "");
       }
       case "PreToolUse": {
         if (tool === "Bash") {
@@ -1475,6 +1477,9 @@ export function initYard(host: Host): Yard {
         s.opts.landed = true;
         host.save();
         set("landed", `Landed on ${info.target}: ${summary}`);
+        // Branches moved under every session of this repository; what clashed may not any more.
+        for (const o of host.sessions) if (o.opts.cwd === s.opts.cwd) o.nudge(true);
+        scheduleForecast(1000);
         return;
       } catch (err) {
         throw `${info.target} couldn't be fast-forwarded: ${String(err).split("\n")[0]}`;
