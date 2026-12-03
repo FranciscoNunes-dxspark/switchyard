@@ -27,6 +27,9 @@ pub struct Digest {
     edits: Vec<String>,
     /// Claude's latest reply (the main thread's, not a subagent's).
     last_message: Option<String>,
+    /// What Claude said along the way (the main thread's text, the latest twelve, each
+    /// cut short): what a written summary is made from.
+    notes: Vec<String>,
     /// When the newest entry was written (0 when there's none).
     last_at_ms: u64,
 }
@@ -128,6 +131,10 @@ fn digest_of(path: &Path, since_ms: u64) -> Digest {
                 Some("text") if assistant && main_thread => {
                     if let Some(t) = b.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
                         d.last_message = Some(clip(t, 1500));
+                        d.notes.push(clip(t, 600));
+                        if d.notes.len() > 12 {
+                            d.notes.remove(0);
+                        }
                     }
                 }
                 _ => {}
@@ -149,6 +156,102 @@ pub async fn conversation_digest(cwd: String, id: String, since_ms: u64) -> Dige
     tauri::async_runtime::spawn_blocking(move || digest_of(&path, since_ms)).await.unwrap_or_default()
 }
 
+/// Copies a conversation's transcript as a new conversation: everything before the
+/// last prompt typed at or before `before_ms` (all of it when that's 0), under the id
+/// `new_id`. Returns false when nothing came before that prompt.
+fn fork_transcript(from: &Path, to: &Path, id: &str, new_id: &str, before_ms: u64) -> std::io::Result<bool> {
+    let text = fs::read_to_string(from)?;
+    let mut lines: Vec<&str> = text.lines().collect();
+    let is_prompt = |line: &str| serde_json::from_str::<Value>(line).ok().is_some_and(|e| prompt_text(&e).is_some());
+    if before_ms > 0 {
+        // The checkpoint is taken as the prompt is sent, a moment before or after the
+        // transcript's own entry for it.
+        let near = lines.iter().rposition(|l| line_time(l).is_some_and(|t| t.abs_diff(before_ms) <= 3000) && is_prompt(l));
+        // A checkpoint that wasn't a prompt's (a manual one, one from a rollback): whole
+        // turns are kept, up to the next prompt, so no tool call is left without its result.
+        let cut = near.or_else(|| lines.iter().position(|l| line_time(l).is_some_and(|t| t > before_ms) && is_prompt(l))).unwrap_or(lines.len());
+        lines.truncate(cut);
+        // What announced that prompt (its place in the queue) goes with it.
+        while lines.last().is_some_and(|l| l.contains("\"type\":\"queue-operation\"") || l.contains("\"type\":\"last-prompt\"")) {
+            lines.pop();
+        }
+    }
+    if !lines.iter().any(|l| is_prompt(l)) {
+        return Ok(false);
+    }
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut out = lines.join("\n").replace(id, new_id);
+    out.push('\n');
+    fs::write(to, out)?;
+    Ok(true)
+}
+
+fn is_conversation_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Gives the folder `to_cwd` (a new work tree) its own copy of conversation `id` of
+/// `cwd`, as it was before the prompt sent at `before_ms`, under `new_id`: a session
+/// started there with `--resume <new_id>` carries on from that point. False when
+/// there's nothing to carry over.
+#[tauri::command]
+pub async fn conversation_fork(cwd: String, id: String, to_cwd: String, new_id: String, before_ms: u64) -> Result<bool, String> {
+    if !is_conversation_id(&id) || !is_conversation_id(&new_id) {
+        return Err("Not a conversation id.".into());
+    }
+    let projects = claude_dir().ok_or("Claude Code's folder wasn't found.")?.join("projects");
+    let from = projects.join(project_key(&cwd)).join(format!("{id}.jsonl"));
+    let to = projects.join(project_key(&to_cwd)).join(format!("{new_id}.jsonl"));
+    tauri::async_runtime::spawn_blocking(move || fork_transcript(&from, &to, &id, &new_id, before_ms).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Asks Claude (the small, fast model, with no tools and nothing saved) to write
+/// `prompt`'s answer: the "while you were away" and standup summaries. It runs outside
+/// any project, so no project's settings, hooks or MCP servers come into it.
+#[tauri::command]
+pub async fn claude_summary(binary: Option<String>, prompt: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = std::env::temp_dir().join("switchyard").join("summary");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let args: Vec<String> = ["-p", "--model", "haiku", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--", &prompt].map(String::from).to_vec();
+        let (program, argv) = crate::pty::launch_spec(binary.as_deref(), &args);
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(argv).current_dir(&dir).env("PATH", crate::pty::augmented_path()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("couldn't run claude: {e}"))?;
+        let started = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if started.elapsed() > std::time::Duration::from_secs(120) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Claude took too long to answer.".into());
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() && !text.is_empty() {
+            Ok(text)
+        } else {
+            Err(format!("Claude didn't answer: {}", String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>()))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +266,37 @@ mod tests {
             let d = digest_of(Path::new(&f), since);
             println!("since {since}: {} ms, {} tool calls", t.elapsed().as_millis(), d.tools);
         }
+    }
+
+    #[test]
+    fn forks_a_conversation_before_a_prompt() {
+        let dir = std::env::temp_dir().join(format!("switchyard-fork-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("old-id.jsonl");
+        let lines = [
+            r#"{"type":"queue-operation","timestamp":"2026-11-13T10:00:00Z","sessionId":"old-id","content":"first"}"#,
+            r#"{"type":"user","timestamp":"2026-11-13T10:00:01Z","sessionId":"old-id","message":{"role":"user","content":"first"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-13T10:00:05Z","sessionId":"old-id","message":{"content":[{"type":"text","text":"done one"}]}}"#,
+            r#"{"type":"cost-state","sessionId":"old-id"}"#,
+            r#"{"type":"queue-operation","timestamp":"2026-11-13T10:05:00Z","sessionId":"old-id","content":"second"}"#,
+            r#"{"type":"user","timestamp":"2026-11-13T10:05:01Z","sessionId":"old-id","message":{"role":"user","content":"second"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-11-13T10:05:09Z","sessionId":"old-id","message":{"content":[{"type":"text","text":"done two"}]}}"#,
+        ];
+        std::fs::write(&from, lines.join("\n")).unwrap();
+        let to = dir.join("other").join("new-id.jsonl");
+        // The checkpoint of the second prompt: taken a moment before its entry was written.
+        let at = parse_iso_ms("2026-11-13T10:05:00.400Z").unwrap();
+        assert!(fork_transcript(&from, &to, "old-id", "new-id", at).unwrap());
+        let copy = std::fs::read_to_string(&to).unwrap();
+        assert_eq!(copy.lines().count(), 4, "{copy}");
+        assert!(copy.contains("done one") && !copy.contains("second") && !copy.contains("old-id") && copy.contains("\"sessionId\":\"new-id\""));
+        // Everything, when no moment is given; nothing to carry over before the first prompt.
+        assert!(fork_transcript(&from, &to, "old-id", "new-id", 0).unwrap());
+        assert_eq!(std::fs::read_to_string(&to).unwrap().lines().count(), 7);
+        let first = parse_iso_ms("2026-11-13T10:00:01Z").unwrap();
+        assert!(!fork_transcript(&from, &dir.join("none.jsonl"), "old-id", "x", first).unwrap());
+        assert!(!dir.join("none.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

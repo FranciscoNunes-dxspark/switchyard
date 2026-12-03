@@ -1785,3 +1785,6 @@ dialog textarea.mono { font-family: var(--mono); font-size: 12px; }
 .in-list li.empty, .tr-list li.empty { position: static; inset: auto; }
 .in-rule-form { align-items: center; }
 .in-rule-form .btn { height: 32px; }
+.away-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+.away-msg.written, .su-written { white-space: pre-wrap; color: var(--text); }
+.su-written { box-shadow: inset 3px 0 0 var(--accent); }

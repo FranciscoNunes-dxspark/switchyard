@@ -152,6 +152,16 @@ fn serve(stream: TcpStream, inner: &Inner, emit: &dyn Fn(Request)) {
     };
     let session = req.get("session").and_then(Value::as_u64).unwrap_or(0) as u32;
     let id = inner.next.fetch_add(1, Ordering::Relaxed) + 1;
+    // Only a tool call about to happen and a permission request can be answered. The
+    // rest (a prompt sent, a tool finished, a turn ended) is news: passed on, and Claude
+    // isn't kept waiting for a reply nobody will give.
+    let event = payload.get("hook_event_name").and_then(Value::as_str).unwrap_or("");
+    if kind == "hook" && !matches!(event, "PreToolUse" | "PermissionRequest") {
+        emit(Request { id, session, kind: kind.to_string(), payload });
+        let mut stream = stream;
+        let _ = stream.write_all(b"\n");
+        return;
+    }
     let (tx, rx) = mpsc::channel();
     lock(&inner.pending).insert(id, tx);
     emit(Request { id, session, kind: kind.to_string(), payload });
@@ -197,6 +207,7 @@ pub(crate) fn hook_settings(exe: &str) -> Value {
         "PreToolUse": [{ "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": hook(10) }],
         "PermissionRequest": [{ "hooks": hook(3600) }],
         "UserPromptSubmit": [{ "hooks": hook(10) }],
+        "PostToolUse": [{ "hooks": hook(10) }],
         "Stop": [{ "hooks": hook(10) }],
     })
 }
@@ -314,9 +325,17 @@ mod tests {
     fn an_unanswered_hook_gets_an_empty_reply_in_time() {
         let (b, _rx) = bridge();
         let t = std::time::Instant::now();
-        let reply = request(b.port(), b.token(), 1, "hook", &json!({ "hook_event_name": "Stop" }), None);
+        let reply = request(b.port(), b.token(), 1, "hook", &json!({ "hook_event_name": "PreToolUse" }), None);
+        let _ = _rx.try_recv();
         assert_eq!(reply.as_deref(), Some(""));
         assert!(t.elapsed() >= HOOK_WAIT && t.elapsed() < HOOK_WAIT + Duration::from_secs(3), "{:?}", t.elapsed());
+        // News that can't be answered isn't waited for at all, even with nobody listening.
+        for event in ["Stop", "PostToolUse", "UserPromptSubmit"] {
+            let t = std::time::Instant::now();
+            assert_eq!(request(b.port(), b.token(), 1, "hook", &json!({ "hook_event_name": event }), None).as_deref(), Some(""));
+            assert!(t.elapsed() < Duration::from_secs(1), "{event}: {:?}", t.elapsed());
+            assert_eq!(_rx.recv_timeout(Duration::from_secs(1)).ok().and_then(|r| r.payload["hook_event_name"].as_str().map(String::from)).as_deref(), Some(event));
+        }
     }
 
     #[test]

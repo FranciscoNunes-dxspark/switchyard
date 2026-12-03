@@ -35,6 +35,16 @@ row("sessions open", sessions);
   row("idle 10 s: backend calls", Object.entries(n).sort((a, b) => b[1] - a[1]).map(([c, k]) => `${c} ${k}`).join(", "));
 }
 
+// 1b. The same once every session has reported through a hook.
+if (hooks) {
+  await page.evaluate(() => { for (let s = 1; s <= 8; s++) window.__hook(900000 + s, s, "Stop"); });
+  await page.waitForTimeout(1500);
+  await page.evaluate(() => { window.__n = {}; });
+  await page.waitForTimeout(10_000);
+  const n = await page.evaluate(() => window.__n);
+  row("idle 10 s, sessions with hooks: backend calls", Object.entries(n).sort((a, b) => b[1] - a[1]).map(([c, k]) => `${c} ${k}`).join(", "));
+}
+
 // 2. A lot of terminal output into the session on screen.
 {
   const r = await page.evaluate(async () => {

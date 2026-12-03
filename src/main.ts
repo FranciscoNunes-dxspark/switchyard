@@ -375,6 +375,10 @@ class Session implements Sess {
   private program = new Map<string, ProgramEntry>();
   /** Set once Claude Code has reported status; the output heuristic is then off. */
   statusSupported = false;
+  /** When a hook last reported from this session (0: never, so it's polled closely). */
+  hookedAt = 0;
+  private polledAt = 0;
+  private nudgeTimer = 0;
   state: ProgramState | null = null;
   private ptyId: number | null = null;
   private restartPending = false;
@@ -631,7 +635,7 @@ class Session implements Sess {
     }
     if (prev !== next) yard.onState(this, prev, next);
     if (prev !== next && changesOpen() && this === active) scheduleChangesRefresh(300);
-    if (prev !== next) void this.refreshStatus().then(() => this.refreshUsage()).then(() => this.refreshDocs());
+    if (prev !== next) void this.refreshAll();
   }
 
   get running() {
@@ -656,6 +660,32 @@ class Session implements Sess {
 
   /** Reads Claude Code's live status: follows /clear and /resume to the conversation
    *  it switched to, and picks up the context window and the plan's limits. */
+  /** Status, usage, documents, in that order (each builds on the one before). */
+  refreshAll() {
+    this.polledAt = Date.now();
+    return this.refreshStatus().then(() => this.refreshUsage()).then(() => this.refreshDocs());
+  }
+
+  nudge(branch: boolean) {
+    this.hookedAt = Date.now();
+    clearTimeout(this.nudgeTimer);
+    // Shortly after: Claude Code writes its status and the conversation just after the event.
+    this.nudgeTimer = window.setTimeout(() => {
+      if (!this.running) return;
+      void this.refreshAll();
+      if (branch) void refreshBranch(this);
+    }, 400);
+  }
+
+  /**
+   * Whether the regular poll should read this session now. One that reports through
+   * hooks says when something happened, so it's only read every 10 s as a safety net
+   * (a /clear or /model shows no hook); one that doesn't is read every time.
+   */
+  pollDue(every: number): boolean {
+    return !this.hookedAt || Date.now() - this.polledAt >= every;
+  }
+
   async refreshStatus() {
     if (this.ptyId == null) return;
     const st = await invoke<ClaudeStatus | null>("pty_status", { id: this.ptyId }).catch(() => null);
@@ -992,6 +1022,7 @@ class Session implements Sess {
       }
     }
     this.program.clear();
+    this.hookedAt = 0;
     this.statusSupported = false;
     this.status = null;
     this.updateProgramStatus();
@@ -1679,7 +1710,7 @@ setInterval(renderLimits, 60_000); // drop a window once it has reset
 // conversation since the last read.
 setInterval(() => {
   if (document.hidden) return;
-  for (const s of sessions) if (s.running) void s.refreshStatus().then(() => s.refreshUsage()).then(() => s.refreshDocs());
+  for (const s of sessions) if (s.running && s.pollDue(10_000)) void s.refreshAll();
   if (docsOpen() && windowFocused) void refreshDocView();
 }, 2000);
 
@@ -1690,7 +1721,13 @@ async function refreshBranch(s: Session) {
   s.setBranch(b);
 }
 // Polled while the window is visible; catches up as soon as it's shown again.
-setInterval(() => !document.hidden && sessions.forEach((s) => void refreshBranch(s)), 4000);
+let branchTick = 0;
+setInterval(() => {
+  if (document.hidden) return;
+  branchTick++;
+  // Sessions that report through hooks are re-read after each shell command; here only every 20 s.
+  for (const s of sessions) if (!s.hookedAt || branchTick % 5 === 0) void refreshBranch(s);
+}, 4000);
 document.addEventListener("visibilitychange", () => !document.hidden && sessions.forEach((s) => void refreshBranch(s)));
 
 // ---------- search ----------
@@ -2532,15 +2569,29 @@ $("#ch-fork").addEventListener("click", async () => {
   const d = new Date();
   const p = (n: number) => String(n).padStart(2, "0");
   const name = `fork-${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  // The conversation comes along, as it was before that prompt: the new session
+  // remembers everything up to there and nothing after.
+  let resumeId: string | undefined;
   try {
     await invoke("git_worktree_add", { cwd: s.opts.cwd, name, from: sha });
+    const [list, wt] = await Promise.all([
+      invoke<Checkpoint[]>("git_checkpoints", { dir: dirOf(s.opts), key: yard.key(s) }).catch(() => []),
+      invoke<WorktreeInfo | null>("worktree_info", { cwd: s.opts.cwd, name }).catch(() => null),
+    ]);
+    const at = list.find((c) => c.sha === sha)?.atMs;
+    const id = crypto.randomUUID();
+    if (at && wt && s.opts.conversationId) {
+      const copied = await invoke<boolean>("conversation_fork", { cwd: dirOf(s.opts), id: s.opts.conversationId, toCwd: wt.path, newId: id, beforeMs: at }).catch(() => false);
+      if (copied) resumeId = id;
+    }
   } catch (err) {
     return showShipMsg(`Couldn't branch off: ${String(err)}`, true);
   }
   startSession({
     ...defaultsFor(s.opts.cwd),
     cwd: s.opts.cwd,
-    conversation: "new",
+    conversation: resumeId ? "resume" : "new",
+    resumeId,
     worktree: name,
     name: `${displayName(s.opts)} · fork`,
     color: s.opts.color,
@@ -3594,6 +3645,7 @@ const host: Host = {
   sessions,
   active: () => active,
   focused: () => windowFocused,
+  binary: () => settings.binary || null,
   activate: (s) => activate(s as Session),
   start: startSession,
   close: (s, force) => closeSession(s as Session, force),

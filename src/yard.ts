@@ -296,7 +296,28 @@ export interface Digest {
   errors: number;
   edits: string[];
   lastMessage: string | null;
+  /** What Claude said along the way, cut short. */
+  notes?: string[];
   lastAtMs: number;
+}
+
+/** The request for a written summary of what one or more sessions did. */
+export function summaryPrompt(sessions: { name: string; d: Digest }[], standup: boolean): string {
+  const parts = sessions.map(({ name, d }) =>
+    [
+      `## Session: ${name}`,
+      `Counts: ${digestLine(d) || "nothing"}`,
+      d.prompts.length ? `What the user asked:\n${d.prompts.map((p) => `- ${p}`).join("\n")}` : "",
+      d.edits.length ? `Files edited: ${d.edits.join(", ")}` : "",
+      d.notes?.length ? `What Claude said along the way (oldest first):\n${d.notes.map((n) => `- ${n.replace(/\s+/g, " ")}`).join("\n")}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
+  const ask = standup
+    ? "Below are notes from today's Claude Code sessions. Write a standup update for the person who ran them: for each session, one or two plain sentences on what got done and what is still open or blocked."
+    : "Below are notes from a Claude Code session that ran while its user was away. In at most three short plain sentences, tell them what was done, whether it worked, and anything they need to decide or look at.";
+  return `${ask} Use only what the notes say; if they don't say whether something worked, don't guess. No preamble, no headings${standup ? " other than each session's name" : ""}.\n\n${parts.join("\n\n")}`.slice(0, 24_000);
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;

@@ -41,6 +41,7 @@ import {
   relativeTo,
   ruleFor,
   shellWrites,
+  summaryPrompt,
   ruleLabel,
   slug,
   stamp,
@@ -116,6 +117,8 @@ export interface Sess {
   /** What Claude says it's doing, or is asking. */
   statusDetail(): string | undefined;
   focus(): void;
+  /** Claude just did something (a hook said so): re-read its status, usage and documents soon. */
+  nudge(branch: boolean): void;
 }
 
 interface LimitWindow {
@@ -138,6 +141,8 @@ export interface Host {
   defaultsFor(cwd: string): Pick<LaunchOptions, "model" | "permissionMode" | "extra">;
   stateLabel(s: Sess): string;
   limits(): { five_hour?: LimitWindow; seven_day?: LimitWindow } | null;
+  /** The `claude` program set in Settings, if any. */
+  binary(): string | null;
   notify(title: string, body: string): void;
   openChanges(): void;
   setLayout(layout: string): void;
@@ -737,6 +742,8 @@ export function initYard(host: Host): Yard {
     const x = X(s);
     x.lastHook = Date.now();
     const tool = String(p.tool_name ?? "");
+    // A shell command may have switched branches; anything may have moved the status on.
+    if (p.hook_event_name !== "PreToolUse") s.nudge(p.hook_event_name !== "PostToolUse" || tool === "Bash");
     const input = p.tool_input;
     switch (p.hook_event_name) {
       case "UserPromptSubmit": {
@@ -1603,8 +1610,22 @@ export function initYard(host: Host): Yard {
     close.innerHTML = icon("x");
     head.append(h("b", "", `While you were away · ${Math.max(1, Math.round((Date.now() - since) / 60_000))} min`), close);
     card.append(head, h("div", "away-line", digestLine(d)));
-    if (d.lastMessage) card.append(h("div", "away-msg", excerpt(d.lastMessage, 420)));
-    if (d.edits.length) card.append(button("See the changes", "btn small", () => (dismissAway(s), host.openChanges())));
+    const msg = h("div", "away-msg", d.lastMessage ? excerpt(d.lastMessage, 420) : "");
+    if (d.lastMessage) card.append(msg);
+    const acts = h("div", "away-acts");
+    if (d.edits.length) acts.append(button("See the changes", "btn small", () => (dismissAway(s), host.openChanges())));
+    // Written by Claude's small model, only when asked: it spends a little of the plan.
+    const sum = button("Summarise", "btn small", async () => {
+      sum.disabled = true;
+      sum.textContent = "Summarising…";
+      const text = await summarise(summaryPrompt([{ name: host.name(s), d }], false));
+      sum.remove();
+      if (!msg.isConnected) acts.before(msg);
+      msg.textContent = text ?? "Claude couldn't be asked for a summary just now.";
+      msg.classList.toggle("written", !!text);
+    }, "Ask Claude for a short written summary (uses a little of your plan)");
+    acts.append(sum);
+    card.append(acts);
     s.el.append(card);
     x.away = card;
   }
@@ -1622,6 +1643,8 @@ export function initYard(host: Host): Yard {
     if (last && Date.now() - last > AWAY_MS) void showAway(s, last);
   }
 
+  const summarise = (prompt: string) => invoke<string>("claude_summary", { binary: host.binary(), prompt }).catch(() => null);
+
   // ---------- standup ----------
 
   const standupDlg = $<HTMLDialogElement>("#standup-dialog");
@@ -1635,6 +1658,7 @@ export function initYard(host: Host): Yard {
     const midnight = new Date().setHours(0, 0, 0, 0);
     const frag = document.createDocumentFragment();
     const md: string[] = [`# Standup · ${new Date().toLocaleDateString()}`];
+    const did: { name: string; d: Digest }[] = [];
     for (const s of host.sessions) {
       const d = s.opts.conversationId ? await call<Digest>("conversation_digest", { cwd: host.dir(s), id: s.opts.conversationId, sinceMs: midnight }) : null;
       const sec = h("section", "su-item");
@@ -1647,6 +1671,7 @@ export function initYard(host: Host): Yard {
         sec.append(h("p", "hint", "Nothing today."));
         md.push("Nothing today.");
       } else {
+        did.push({ name: host.name(s), d });
         sec.append(h("p", "su-line", digestLine(d)));
         md.push(digestLine(d));
         if (d.prompts.length) {
@@ -1665,6 +1690,20 @@ export function initYard(host: Host): Yard {
     if (!host.sessions.length) frag.append(h("p", "hint", "No sessions are open."));
     standupText = md.join("\n");
     body.replaceChildren(frag);
+    const write = $<HTMLButtonElement>("#su-write");
+    write.hidden = !did.length;
+    write.disabled = false;
+    write.textContent = "Write it up";
+    write.onclick = async () => {
+      write.disabled = true;
+      write.textContent = "Writing…";
+      const text = await summarise(summaryPrompt(did, true));
+      write.textContent = text ? "Written" : "Couldn't write it";
+      if (!text || !standupDlg.open) return;
+      body.querySelector(".su-written")?.remove();
+      body.prepend(h("section", "su-item su-written", text));
+      standupText = `${md[0]}\n\n${text}\n${md.slice(1).join("\n")}`;
+    };
   }
   $("#su-copy").addEventListener("click", () => {
     void invoke("write_clipboard_text", { text: standupText }).catch(() => navigator.clipboard.writeText(standupText).catch(() => {}));

@@ -279,7 +279,7 @@ fn find_windows_exe(path: &str, exists: impl Fn(&Path) -> bool) -> Option<PathBu
 /// Returns (program, argv) that launches claude with `args`.
 /// With an explicit binary we exec it directly. Otherwise we go through the
 /// user's login shell so their PATH (nvm, asdf, ...) is honoured.
-fn launch_spec(binary: Option<&str>, args: &[String]) -> (String, Vec<String>) {
+pub(crate) fn launch_spec(binary: Option<&str>, args: &[String]) -> (String, Vec<String>) {
     if let Some(bin) = binary.filter(|b| !b.trim().is_empty()) {
         return (bin.trim().to_string(), args.to_vec());
     }

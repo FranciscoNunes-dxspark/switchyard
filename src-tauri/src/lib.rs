@@ -70,6 +70,8 @@ pub fn run() {
             docs::read_document,
             bridge::bridge_reply,
             digest::conversation_digest,
+            digest::conversation_fork,
+            digest::claude_summary,
             tasks::run_script,
             tasks::copy_files,
             tasks::gh_issues,

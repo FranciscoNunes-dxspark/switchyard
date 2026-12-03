@@ -501,6 +501,20 @@ const scenarios = {
     await p.click("#ch-rollback");
     await p.waitForTimeout(400);
     const rolled = await p.evaluate(() => window.__ran("git_rollback")[0]);
+    // Branching off takes the files and the conversation as they were at that prompt.
+    await p.evaluate(() => {
+      window.__ret.worktree_info = (a) => ({ root: "/w/a", path: `/w/a/.claude/worktrees/${a.name}`, exists: true });
+      window.__ret.conversation_fork = true;
+      window.__ret.conversation_exists = true;
+    });
+    await p.selectOption("#ch-scope", "c0ffee");
+    await p.waitForTimeout(300);
+    await p.click("#ch-fork");
+    await p.waitForTimeout(900);
+    const fork = await p.evaluate(() => ({ add: window.__ran("git_worktree_add")[0], copy: window.__ran("conversation_fork")[0], spawn: window.__ran("pty_spawn").pop(), tabs: document.querySelectorAll("#tabs li").length }));
+    const forkOk = fork.add?.from === "c0ffee" && fork.copy?.id === "a" && fork.copy?.beforeMs > 0 && fork.copy?.toCwd === `/w/a/.claude/worktrees/${fork.add.name}`
+      && fork.spawn.cwd === fork.copy.toCwd && fork.spawn.args.join(" ").includes(`--resume ${fork.copy.newId}`) && fork.tabs === 2;
+    if (!forkOk) return [false, `branch off: ${JSON.stringify(fork)}`];
     const ok = before.options === 2 && before.rollback && scoped.file === "b.ts" && scoped.info.includes("since that prompt") && scoped.diff?.from === "c0ffee" && scoped.diff?.to === "f00d" && rolled?.sha === "c0ffee";
     return [ok, `${before.options} choices, shows ${scoped.file} (${scoped.info}), diff ${scoped.diff?.from}..${scoped.diff?.to}, rolled back to ${rolled?.sha}`];
   }],
@@ -590,7 +604,7 @@ const scenarios = {
   }],
   "coming back to a session shows what happened meanwhile": [1, async (p) => {
     await p.evaluate(() => {
-      window.__ret.conversation_digest = { turns: 1, prompts: ["fix the flaky test"], tools: 14, commands: 5, errors: 1, edits: ["/w/a/src/a.ts", "/w/a/src/b.ts"], lastMessage: "The test was racing the server start; it now waits for the port.", lastAtMs: Date.now() };
+      window.__ret.conversation_digest = { turns: 1, prompts: ["fix the flaky test"], tools: 14, commands: 5, errors: 1, edits: ["/w/a/src/a.ts", "/w/a/src/b.ts"], lastMessage: "The test was racing the server start; it now waits for the port.", notes: ["Looking at the test.", "The test was racing the server start; it now waits for the port."], lastAtMs: Date.now() };
     });
     await p.waitForTimeout(2200); // seen at least once
     await p.evaluate(() => {
@@ -602,6 +616,13 @@ const scenarios = {
     await p.waitForTimeout(300);
     await shot(p, "away");
     const card = await p.evaluate(() => ({ line: document.querySelector(".away-card .away-line")?.textContent, msg: document.querySelector(".away-card .away-msg")?.textContent, since: window.__ran("conversation_digest")[0]?.sinceMs > 0 }));
+    // A written summary, only when asked for.
+    await p.evaluate(() => { window.__ret.claude_summary = (a) => (a.prompt.includes("fix the flaky test") && a.prompt.includes("it now waits") ? "Fixed the flaky test; all green." : "?"); });
+    const asked = await p.evaluate(() => window.__ran("claude_summary").length);
+    await p.click(".away-acts .btn:last-child");
+    await p.waitForTimeout(200);
+    const written = await p.evaluate(() => document.querySelector(".away-card .away-msg")?.textContent);
+    if (asked !== 0 || written !== "Fixed the flaky test; all green.") return [false, `summary: asked early ${asked}, got "${written}"`];
     await p.click(".xterm");
     await p.keyboard.type("x");
     await p.waitForTimeout(100);
