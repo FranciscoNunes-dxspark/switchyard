@@ -15,6 +15,8 @@ function fakeBackend() {
   let nextCb = 1;
   let nextPty = 0;
   window.__calls = [];
+  window.__log = [];
+  window.__ret = {};
   window.__ch = {};
   window.__listeners = {};
   window.__opt = { spawnDelay: 0, writeFails: false, dialogAnswer: "End session" };
@@ -28,6 +30,7 @@ function fakeBackend() {
     unregisterCallback: (id) => delete cbs[id],
     convertFileSrc: (x) => x,
     invoke: async (cmd, args) => {
+      window.__log.push([cmd, args]);
       const call = [cmd, args?.id ?? null, cmd === "pty_write" ? args.data : (args?.bytes ?? null)];
       if (/^pty_(spawn|write|kill|ack)$/.test(cmd) || cmd === "plugin:dialog|message") window.__calls.push(call);
       if (cmd === "pty_spawn") {
@@ -42,6 +45,8 @@ function fakeBackend() {
         return nextCb++;
       }
       if (cmd === "pty_write" && window.__opt.writeFails) throw "session not found";
+      // A scenario's own answers: a value, or a function of the arguments.
+      if (cmd in window.__ret) return typeof window.__ret[cmd] === "function" ? window.__ret[cmd](args) : window.__ret[cmd];
       if (cmd === "plugin:dialog|message") return window.__opt.dialogAnswer;
       if (cmd === "claude_version") return "2.0.0 (Claude Code)";
       if (cmd === "git_changes") return window.__git ?? { branch: "main", files: [], upstream: null, ahead: 0, hasRemote: false };
@@ -75,9 +80,23 @@ function fakeBackend() {
       cbs[h]({ event: `tauri://drag-${kind}`, id: 0, payload: { paths, position: { x: x * r, y: y * r } } });
     }
   };
+  // What Claude Code's hooks and a conductor's tools send through the backend's bridge.
+  window.__bridge = (id, session, kind, payload) => {
+    for (const h of window.__listeners["bridge-request"] ?? []) cbs[h]({ event: "bridge-request", id: 0, payload: { id, session, kind, payload } });
+  };
+  window.__hook = (id, session, event, extra = {}) => window.__bridge(id, session, "hook", { hook_event_name: event, cwd: "/w/a", ...extra });
+  window.__reply = (id) => window.__log.find((c) => c[0] === "bridge_reply" && c[1].id === id)?.[1].reply;
+  window.__ran = (cmd) => window.__log.filter((c) => c[0] === cmd).map((c) => c[1]);
+  window.__writes = (id) => window.__calls.filter((c) => c[0] === "pty_write" && (id == null || c[1] === id)).map((c) => c[2]).join("");
+  window.__state = (id, state) => window.__send(id, `\x1b]7501;state=${state}\x07`);
+  window.__windowFocus = (focused) => {
+    const ev = focused ? "tauri://focus" : "tauri://blur";
+    for (const h of window.__listeners[ev] ?? []) cbs[h]({ event: ev, id: 0, payload: focused });
+  };
   window.__count = (cmd) => window.__calls.filter((c) => c[0] === cmd).length;
   window.__acked = (id) => window.__calls.filter((c) => c[0] === "pty_ack" && (id == null || c[1] === id)).reduce((a, c) => a + c[2], 0);
-  const sessions = (window.__sessions ?? ["a"]).map((x) => ({ cwd: `/w/${x}`, conversationId: x, model: "", permissionMode: "", conversation: "new", extra: "" }));
+  const sessions = (window.__sessions ?? ["a"]).map((x) => ({ cwd: `/w/${x}`, conversationId: x, model: "", permissionMode: "", conversation: "new", extra: "", ...window.__sessionOpts?.[x] }));
+  for (const [k, v] of Object.entries(window.__storage ?? {})) localStorage.setItem(k, JSON.stringify(v));
   localStorage.setItem("workspace", JSON.stringify({ active: 0, sessions }));
 }
 
@@ -88,6 +107,9 @@ const endFirstRun = async (p) => {
 };
 
 /** name → [sessions to open, scenario]; a scenario returns [passed, detail]. */
+// SHOTS=<folder> saves pictures of the screens the scenarios pass through.
+const shot = (p, name) => (process.env.SHOTS ? p.screenshot({ path: `${process.env.SHOTS}/${name}.png` }) : null);
+
 const scenarios = {
   "pressing Enter twice on an ended session starts one Claude": [1, async (p) => {
     await endFirstRun(p);
@@ -315,6 +337,251 @@ const scenarios = {
     const ok = pushLabel === "Push ↑1" && calls.join(",") === "git_commit:Fix it,git_push:" && after.push && after.commit;
     return [ok, `push showed "${pushLabel}", ran ${calls.join(", ")}, then "${after.msg}", push hidden ${after.push}, commit disabled ${after.commit}`];
   }],
+  "a permission request is answered from the inbox, and a rule remembers it": [2, async (p) => {
+    const ask = (id) => p.evaluate((id) => window.__hook(id, 2, "PermissionRequest", { cwd: "/w/b", tool_name: "Bash", tool_input: { command: "npm test" } }), id);
+    await ask(11);
+    await p.waitForTimeout(200);
+    const shown = await p.evaluate(() => ({
+      bar: document.querySelector(".term:nth-of-type(2) .perm-bar code")?.textContent,
+      count: document.querySelector("#inbox-count").textContent,
+      early: window.__reply(11) ?? null,
+    }));
+    await p.keyboard.press("Control+Shift+I");
+    await p.waitForTimeout(200);
+    await shot(p, "inbox");
+    const item = await p.evaluate(() => document.querySelector("#in-list li.on .in-title")?.textContent);
+    await p.keyboard.press("a");
+    await p.waitForTimeout(200);
+    const first = await p.evaluate(() => ({ reply: window.__reply(11), bar: !!document.querySelector(".perm-bar"), left: document.querySelectorAll("#in-list li:not(.empty)").length }));
+    await p.keyboard.press("Escape");
+    // The same command again, in the same project: answered without asking.
+    await ask(12);
+    await p.evaluate(() => window.__hook(13, 2, "PermissionRequest", { cwd: "/w/b", tool_name: "Bash", tool_input: { command: "npm test; rm -rf ~" } }));
+    await p.waitForTimeout(200);
+    const again = await p.evaluate(() => ({ same: window.__reply(12), other: window.__reply(13) ?? null, bar: !!document.querySelector(".perm-bar") }));
+    await p.click("#tabs li:nth-child(2)");
+    await p.waitForTimeout(300);
+    await shot(p, "permission");
+    await p.click(".perm-bar .btn:nth-child(3)"); // Deny
+    await p.waitForTimeout(100);
+    const denied = await p.evaluate(() => window.__reply(13));
+    const allow = (r) => !!r && JSON.parse(r).hookSpecificOutput.decision.behavior === "allow";
+    const ok = shown.bar === "npm test" && shown.count === "1" && shown.early === null && item?.includes("wants to use Bash") && allow(first.reply) && !first.bar && first.left === 0
+      && allow(again.same) && again.other === null && again.bar && JSON.parse(denied).hookSpecificOutput.decision.behavior === "deny";
+    return [ok, `bar "${shown.bar}", inbox ${shown.count}, "${item}", allowed ${allow(first.reply)}, rule reused ${allow(again.same)}, chained command asked ${again.bar}, then ${denied && JSON.parse(denied).hookSpecificOutput.decision.behavior}`];
+  }],
+  "two sessions can't edit the same file at once": [2, async (p) => {
+    const edit = (id, session) => p.evaluate(([id, session]) => window.__hook(id, session, "PreToolUse", { tool_name: "Edit", tool_input: { file_path: "/w/a/src/x.ts" } }), [id, session]);
+    await p.evaluate(() => window.__hook(1, 1, "UserPromptSubmit", { prompt: "change x" }));
+    await edit(2, 1);
+    await edit(3, 2);
+    await p.waitForTimeout(100);
+    const during = await p.evaluate(() => [window.__reply(2), window.__reply(3)]);
+    await p.evaluate(() => window.__hook(4, 1, "Stop"));
+    await edit(5, 2);
+    await p.waitForTimeout(100);
+    const after = await p.evaluate(() => window.__reply(5));
+    // A territory keeps a session to its own folders.
+    await p.evaluate(() => window.__hook(6, 1, "PreToolUse", { tool_name: "Write", tool_input: { file_path: "docs/a.md" } }));
+    await p.waitForTimeout(100);
+    const inside = await p.evaluate(() => window.__reply(6));
+    const refused = during[1] ? JSON.parse(during[1]).hookSpecificOutput : {};
+    const ok = during[0] === "" && refused.permissionDecision === "deny" && refused.permissionDecisionReason.includes('"a"') && after === "" && JSON.parse(inside).hookSpecificOutput.permissionDecision === "deny";
+    return [ok, `first edit ${JSON.stringify(during[0])}, second ${refused.permissionDecision} (${(refused.permissionDecisionReason ?? "").slice(0, 60)}…), after the turn ${JSON.stringify(after)}, outside territory ${inside ? "denied" : "allowed"}`];
+  }, { sessionOpts: { a: { territory: "src" } } }],
+  "a queued prompt is sent when the turn ends": [1, async (p) => {
+    await p.evaluate(() => { window.__state(1, "working"); });
+    await p.waitForTimeout(200);
+    await p.click(".xterm");
+    await p.keyboard.press("Control+Shift+E");
+    await p.keyboard.type("then run the linter");
+    await p.keyboard.press("Control+Enter");
+    await p.waitForTimeout(300);
+    await shot(p, "queue");
+    const queued = await p.evaluate(() => ({ chip: document.querySelector('.term.active .ychip[data-act="queue"] b')?.textContent, sent: window.__writes(1).includes("linter") }));
+    await p.keyboard.press("Escape");
+    await p.evaluate(() => { window.__calls = []; window.__state(1, "idle"); });
+    await p.waitForTimeout(600);
+    const sent = await p.evaluate(() => ({ text: window.__writes(1), chip: document.querySelector('.term.active .ychip[data-act="queue"] b')?.textContent ?? "" }));
+    const ok = queued.chip === "1" && !queued.sent && sent.text.includes("then run the linter") && sent.text.endsWith("\r") && sent.chip === "";
+    return [ok, `queued ${queued.chip}, sent early ${queued.sent}, then sent ${JSON.stringify(sent.text.slice(0, 40))}`];
+  }],
+  "queued prompts wait while the plan's limit is used up": [1, async (p) => {
+    await p.evaluate(() => {
+      window.__ret.pty_status = { session_id: "a", rate_limits: { five_hour: { used_percentage: 100, resets_at: Math.floor(Date.now() / 1000) + 3600 } } };
+      window.__state(1, "working");
+    });
+    await p.waitForTimeout(2300); // one status poll
+    await p.click(".xterm");
+    await p.keyboard.press("Control+Shift+E");
+    await p.keyboard.type("carry on");
+    await p.keyboard.press("Control+Enter");
+    await p.keyboard.press("Escape");
+    await p.evaluate(() => { window.__calls = []; window.__state(1, "idle"); });
+    await p.waitForTimeout(500);
+    const held = await p.evaluate(() => ({ sent: window.__writes(1).includes("carry on"), chip: document.querySelector('.term.active .ychip[data-act="queue"]')?.textContent }));
+    // The limit resets: the prompt goes.
+    await p.evaluate(() => { window.__ret.pty_status = { session_id: "a", rate_limits: { five_hour: { used_percentage: 2, resets_at: Math.floor(Date.now() / 1000) + 18000 } } }; });
+    await p.waitForTimeout(4500);
+    const sent = await p.evaluate(() => window.__writes(1).includes("carry on"));
+    return [!held.sent && /until/.test(held.chip ?? "") && sent, `held ${!held.sent} (chip "${held.chip}"), sent after the reset ${sent}`];
+  }],
+  "a failing check goes back to Claude": [1, async (p) => {
+    await p.evaluate(() => {
+      window.__ret.run_script = { code: 1, output: "FAIL src/a.test.ts\n1 failed", timedOut: false };
+      window.__state(1, "working");
+    });
+    await p.waitForTimeout(200);
+    await p.evaluate(() => { window.__calls = []; window.__state(1, "idle"); });
+    await p.waitForTimeout(700);
+    await shot(p, "check");
+    const r = await p.evaluate(() => ({ ran: window.__ran("run_script")[0], text: window.__writes(1), chip: document.querySelector(".term.active .ychip.bad")?.textContent }));
+    const ok = r.ran?.script === "npm test" && r.ran?.dir === "/w/a" && r.text.includes("check failed") && r.text.includes("1 failed") && r.chip === "Check failed";
+    return [ok, `ran ${JSON.stringify(r.ran?.script)} in ${r.ran?.dir}, chip "${r.chip}", sent ${JSON.stringify(r.text.slice(0, 50))}`];
+  }, { sessionOpts: { a: { autoCheck: true } }, storage: { projects: { "/w/a": { check: "npm test" } } } }],
+  "one part of a change can be reverted": [1, async (p) => {
+    await p.evaluate(() => {
+      window.__git = { branch: "main", files: [{ path: "src/a.ts", status: " M", added: 1, removed: 1, binary: false }], upstream: null, ahead: 0, hasRemote: false };
+    });
+    await p.click("#tb-changes");
+    await p.waitForTimeout(300);
+    await p.click("#ch-files li");
+    await p.waitForTimeout(300);
+    await p.hover("#ch-diff .hunk");
+    await shot(p, "hunk");
+    await p.click("#ch-diff .hunk-revert");
+    await p.waitForTimeout(300);
+    const r = await p.evaluate(() => ({ order: window.__log.map((c) => c[0]).filter((c) => c === "git_snapshot" || c === "git_revert_hunk"), patch: window.__ran("git_revert_hunk")[0]?.patch }));
+    const ok = r.order.join() === "git_snapshot,git_revert_hunk" && r.patch === "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n";
+    return [ok, `${r.order.join(" then ")}; patch ${JSON.stringify(r.patch)}`];
+  }],
+  "the files can be compared with, and rolled back to, a checkpoint": [1, async (p) => {
+    await p.evaluate(() => {
+      window.__opt.dialogAnswer = "Roll back";
+      window.__ret.git_checkpoints = [{ sha: "c0ffee", seq: 2, label: "make it faster", atMs: Date.now() - 60000 }];
+      window.__ret.git_changes_since = { head: "f00d", files: [{ path: "src/b.ts", status: "M ", added: 4, removed: 2, binary: false }] };
+      window.__ret.git_rollback = { sha: "beef", seq: 3 };
+    });
+    await p.click("#tb-changes");
+    await p.waitForTimeout(400);
+    const before = await p.evaluate(() => ({ options: document.querySelector("#ch-scope").options.length, rollback: document.querySelector("#ch-rollback").hidden }));
+    await p.selectOption("#ch-scope", "c0ffee");
+    await p.waitForTimeout(400);
+    await p.click("#ch-files li");
+    await p.waitForTimeout(200);
+    await shot(p, "checkpoint");
+    const scoped = await p.evaluate(() => ({ file: document.querySelector("#ch-files .fname")?.textContent, info: document.querySelector("#ch-info").textContent, diff: window.__ran("git_diff_since")[0] }));
+    await p.click("#ch-rollback");
+    await p.waitForTimeout(400);
+    const rolled = await p.evaluate(() => window.__ran("git_rollback")[0]);
+    const ok = before.options === 2 && before.rollback && scoped.file === "b.ts" && scoped.info.includes("since that prompt") && scoped.diff?.from === "c0ffee" && scoped.diff?.to === "f00d" && rolled?.sha === "c0ffee";
+    return [ok, `${before.options} choices, shows ${scoped.file} (${scoped.info}), diff ${scoped.diff?.from}..${scoped.diff?.to}, rolled back to ${rolled?.sha}`];
+  }],
+  "a conductor session starts and prompts other sessions": [1, async (p) => {
+    await p.evaluate(() => {
+      window.__calls = [];
+      window.__bridge(21, 1, "tool", { name: "spawn_session", arguments: { name: "Docs writer", prompt: "Write the README" } });
+    });
+    await p.waitForTimeout(600);
+    const spawned = await p.evaluate(() => ({ tabs: document.querySelectorAll("#tabs li").length, active: document.querySelector("#tabs li.active .name").textContent, args: window.__ran("pty_spawn").pop()?.args, reply: JSON.parse(window.__reply(21)) }));
+    await p.evaluate(() => {
+      window.__bridge(22, 1, "tool", { name: "list_sessions", arguments: {} });
+      window.__state(2, "working");
+      window.__bridge(23, 1, "tool", { name: "send_prompt", arguments: { session: 2, prompt: "Also add a licence section" } });
+    });
+    await p.waitForTimeout(300);
+    const list = await p.evaluate(() => JSON.parse(JSON.parse(window.__reply(22)).text));
+    await p.evaluate(() => { window.__calls = []; window.__state(2, "idle"); });
+    await p.waitForTimeout(500);
+    const sent = await p.evaluate(() => window.__writes(2));
+    const ok = spawned.tabs === 2 && spawned.active === "a" && spawned.args?.slice(-2).join("|") === "--|Write the README" && spawned.reply.text.includes("Started session 2")
+      && list.length === 2 && list[1].name === "Docs writer" && sent.includes("licence section");
+    return [ok, `${spawned.tabs} sessions (still on "${spawned.active}"), started with ${JSON.stringify(spawned.args?.slice(-2))}, listed ${list.map((s) => s.name).join(", ")}, later prompt delivered ${sent.includes("licence")}`];
+  }],
+  "a race puts one prompt in several work trees": [1, async (p) => {
+    await p.evaluate(() => { window.__ret.worktree_info = (a) => ({ root: "/w/a", path: `/w/a/.claude/worktrees/${a.name}`, exists: false }); window.__calls = []; });
+    await p.keyboard.press("Control+Shift+K");
+    await p.keyboard.type("Race: one prompt");
+    await p.keyboard.press("Enter");
+    await p.waitForTimeout(300);
+    await p.fill("#rc-text", "Make the parser faster");
+    await p.selectOption("#rc-lanes .rc-lane:nth-child(2) select", "opus");
+    await shot(p, "race");
+    await p.click("#race-form button.primary");
+    await p.waitForTimeout(900);
+    const r = await p.evaluate(() => ({
+      names: [...document.querySelectorAll("#tabs li .name")].map((n) => n.textContent),
+      spawns: window.__ran("pty_spawn").slice(-2).map((a) => a.args.join(" ")),
+      split: document.querySelector("#terminals").className,
+    }));
+    const ok = r.names.join("|") === "a|Race A|Race B · opus" && r.spawns.every((a) => /--worktree race-[\d-]+-[ab]/.test(a) && a.endsWith("-- Make the parser faster")) && r.spawns[1].includes("--model opus") && r.split.includes("columns");
+    return [ok, `${r.names.join(", ")}; ${r.spawns[1]}`];
+  }],
+  "the merge train rebases, checks and lands a work tree": [1, async (p) => {
+    await p.evaluate(() => {
+      let behind = 1;
+      window.__ret.worktree_info = (a) => ({ root: "/w/a", path: `/w/a/.claude/worktrees/${a.name}`, exists: true });
+      window.__ret.git_land_info = () => ({ branch: "worktree-feat", root: "/w/a", target: "main", clean: true, ahead: 2, behind });
+      window.__ret.git_rebase = () => { behind = 0; return { ok: true, conflicts: [], message: "" }; };
+      window.__ret.run_script = { code: 0, output: "ok", timedOut: false };
+      window.__ret.git_ff = "abc1234 Add feature";
+    });
+    await p.keyboard.press("Control+Shift+K");
+    await p.keyboard.type("Merge train");
+    await p.keyboard.press("Enter");
+    await p.waitForTimeout(400);
+    await shot(p, "train");
+    const offered = await p.evaluate(() => document.querySelector("#tr-list .tr-status")?.textContent);
+    await p.click("#tr-go");
+    await p.waitForTimeout(600);
+    const r = await p.evaluate(() => ({
+      steps: window.__log.map((c) => c[0]).filter((c) => /^git_(rebase|ff)$|^run_script$/.test(c)).join(" > "),
+      ff: window.__ran("git_ff")[0], status: document.querySelector("#tr-list .tr-status")?.textContent, state: document.querySelector("#tr-list li")?.dataset.state,
+    }));
+    const ok = offered.includes("worktree-feat → main") && r.steps === "git_rebase > run_script > git_ff" && r.ff.dir === "/w/a" && r.ff.branch === "worktree-feat" && r.state === "landed";
+    return [ok, `offered "${offered}"; ${r.steps}; ${r.status}`];
+  }, { sessionOpts: { a: { worktree: "feat", workdir: "/w/a/.claude/worktrees/feat", setupDone: true } }, storage: { projects: { "/w/a": { check: "npm test" } } } }],
+  "the board sorts sessions by what they need": [3, async (p) => {
+    await p.evaluate(() => {
+      window.__state(1, "working");
+      window.__hook(31, 2, "PermissionRequest", { tool_name: "Bash", tool_input: { command: "make deploy" } });
+      window.__ret.worktree_info = (a) => ({ root: "/w/a", path: `/w/a/.claude/worktrees/${a.name}`, exists: false });
+      window.__ret.gh_issues = [{ number: 7, title: "Crash on empty input", url: "https://github.com/o/r/issues/7", body: "Steps…", labels: ["bug"] }];
+    });
+    await p.waitForTimeout(200);
+    await p.keyboard.press("Control+Shift+Y");
+    await p.waitForTimeout(400);
+    await shot(p, "board");
+    const cols = await p.evaluate(() => Object.fromEntries([...document.querySelectorAll("#bd-cols .bd-col")].map((c) => [c.querySelector("header span").textContent, [...c.querySelectorAll(".bd-name")].map((n) => n.textContent)])));
+    await p.evaluate(() => { window.__calls = []; });
+    await p.click(".bd-issue .btn");
+    await p.waitForTimeout(700);
+    const started = await p.evaluate(() => ({ tabs: document.querySelectorAll("#tabs li").length, args: window.__ran("pty_spawn").pop()?.args.join(" ") }));
+    const ok = cols["Working"].join() === "a" && cols["Needs you"].join() === "b" && cols["Idle"].join() === "c" && cols["Issues"][0] === "#7 Crash on empty input"
+      && started.tabs === 4 && started.args.includes("--worktree issue-7") && started.args.includes("Work on GitHub issue #7");
+    return [ok, `${JSON.stringify(cols)}; ${started.tabs} tabs, issue started with ${JSON.stringify(started.args)}`];
+  }],
+  "coming back to a session shows what happened meanwhile": [1, async (p) => {
+    await p.evaluate(() => {
+      window.__ret.conversation_digest = { turns: 1, prompts: ["fix the flaky test"], tools: 14, commands: 5, errors: 1, edits: ["/w/a/src/a.ts", "/w/a/src/b.ts"], lastMessage: "The test was racing the server start; it now waits for the port.", lastAtMs: Date.now() };
+    });
+    await p.waitForTimeout(2200); // seen at least once
+    await p.evaluate(() => {
+      window.__windowFocus(false);
+      const now = Date.now;
+      Date.now = () => now() + 6 * 60000;
+      window.__windowFocus(true);
+    });
+    await p.waitForTimeout(300);
+    await shot(p, "away");
+    const card = await p.evaluate(() => ({ line: document.querySelector(".away-card .away-line")?.textContent, msg: document.querySelector(".away-card .away-msg")?.textContent, since: window.__ran("conversation_digest")[0]?.sinceMs > 0 }));
+    await p.click(".xterm");
+    await p.keyboard.type("x");
+    await p.waitForTimeout(100);
+    const gone = await p.evaluate(() => !document.querySelector(".away-card"));
+    const ok = card.line === "1 prompt · 14 tool calls · 5 commands · 2 files edited (a.ts, b.ts) · 1 tool error" && card.msg?.includes("racing") && card.since && gone;
+    return [ok, `"${card.line}", dismissed by typing ${gone}`];
+  }],
 };
 
 const server = await createServer({ server: { port: 0, strictPort: false }, logLevel: "error" });
@@ -322,9 +589,11 @@ await server.listen();
 const url = server.resolvedUrls.local[0];
 const browser = await chromium.launch();
 let failed = 0;
-for (const [name, [count, run]] of Object.entries(scenarios)) {
+const only = process.argv[2];
+for (const [name, [count, run, setup = {}]] of Object.entries(scenarios)) {
+  if (only && !name.includes(only)) continue;
   const page = await browser.newPage({ viewport: { width: 1200, height: 700 } });
-  await page.addInitScript(`window.__sessions = ${JSON.stringify(["a", "b", "c"].slice(0, count))}; (${fakeBackend})();`);
+  await page.addInitScript(`window.__sessions = ${JSON.stringify(["a", "b", "c"].slice(0, count))}; window.__sessionOpts = ${JSON.stringify(setup.sessionOpts ?? {})}; window.__storage = ${JSON.stringify(setup.storage ?? {})}; (${fakeBackend})();`);
   await page.goto(url);
   await page.waitForTimeout(1200);
   let result;
@@ -339,5 +608,5 @@ for (const [name, [count, run]] of Object.entries(scenarios)) {
 }
 await browser.close();
 await server.close();
-console.log(failed ? `\n${failed} failed` : `\nall ${Object.keys(scenarios).length} passed`);
+console.log(failed ? `\n${failed} failed` : only ? "\nall selected passed" : `\nall ${Object.keys(scenarios).length} passed`);
 process.exit(failed ? 1 : 0);

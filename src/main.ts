@@ -20,11 +20,12 @@ import { getVersion } from "@tauri-apps/api/app";
 
 import { type Doc, type Todo, todoSummary, docDetail, docKey, docName, firstHeading, isArtifactUrl, needsClaudeRuntime, pageTitle, pageTitles, previewUrl, renderMarkdown } from "./docs";
 import { SEARCH_DECORATIONS, TERMINAL_THEMES, type ThemeName } from "./themes";
+import { type ConversationMode, type Host, type LaunchOptions, type Sess, type Yard, initYard } from "./features";
+import { type LimitSample, fmtMinutes, hunkPatch, minutesToFull, pushSample } from "./yard";
 
 // ---------- persisted settings ----------
 
 type ThemePref = "system" | ThemeName;
-type ConversationMode = "new" | "continue" | "resume";
 
 
 interface Settings {
@@ -42,27 +43,12 @@ interface Settings {
   notifications: boolean;
   /** Reopen last session's workspace on launch. */
   restore: boolean;
+  /** Stop two sessions editing the same file at the same time. */
+  interlock?: boolean;
 }
 
-interface LaunchOptions {
-  cwd: string;
-  model: string;
-  permissionMode: string;
-  conversation: ConversationMode;
-  resumeId?: string;
-  resumeTitle?: string;
-  /** Claude Code's id for this session's conversation, so it can be reopened exactly. */
-  conversationId?: string;
-  extra: string;
-  /** Display name chosen by the user (also passed to Claude Code as --name). */
-  name?: string;
-  /** Colour tag (a SESSION_COLORS key). */
-  color?: string;
-  /** Run in a git worktree of this name (Claude Code's --worktree). */
-  worktree?: string;
-  /** Where the session actually runs: the worktree's folder, once known. */
-  workdir?: string;
-}
+/** The yard's features (src/features.ts); set up before any session exists. */
+let yard: Yard;
 
 /** The folder a session runs in: its worktree if it has one, else the chosen folder. */
 const dirOf = (o: LaunchOptions) => o.workdir ?? o.cwd;
@@ -198,7 +184,11 @@ function buildArgs(o: LaunchOptions, conversationSaved: boolean, createWorktree 
   if (o.conversationId) args.push(conversationSaved ? "--resume" : "--session-id", o.conversationId);
   else if (o.conversation === "continue") args.push("--continue");
   else if (o.conversation === "resume" && o.resumeId) args.push("--resume", o.resumeId);
-  return args.concat(splitArgs(o.extra));
+  args.push(...splitArgs(o.extra));
+  // A session started with a prompt gets it as Claude's own argument: it's taken once
+  // Claude is ready for it, whatever it asks first. Only until the conversation exists.
+  if (o.prompt && !conversationSaved) args.push("--", o.prompt);
+  return args;
 }
 
 /** Gives a session its conversation id the first time it starts. */
@@ -357,7 +347,11 @@ function guarded<A extends unknown[]>(fn: (...args: A) => boolean | void): (...a
   };
 }
 
-class Session {
+let nextUid = 0;
+
+class Session implements Sess {
+  /** Numbers the session while the app runs (what a conductor session calls it). */
+  readonly uid = ++nextUid;
   readonly el: HTMLDivElement;
   readonly body: HTMLDivElement;
   readonly term: Terminal;
@@ -409,6 +403,7 @@ class Session {
         <span class="state-label" hidden></span>
         <button class="todo-chip" hidden></button>
         <span class="usage" hidden></span>
+        <span class="yard-chips"></span>
         <span class="chips-row"></span>
         <button class="icon-btn" data-act="zoom" title="Maximise">${icon("max")}</button>
         <button class="icon-btn" data-act="restart" title="Restart session">${icon("restart")}</button>
@@ -634,12 +629,29 @@ class Session {
     } else if (prev === "working" && (next === "idle" || next === "done")) {
       this.flagAttention("finished", shown?.title);
     }
+    if (prev !== next) yard.onState(this, prev, next);
     if (prev !== next && changesOpen() && this === active) scheduleChangesRefresh(300);
     if (prev !== next) void this.refreshStatus().then(() => this.refreshUsage()).then(() => this.refreshDocs());
   }
 
   get running() {
     return this.ptyId != null;
+  }
+
+  /** The backend's id of the running process (hooks and tools name the session by it). */
+  get pty() {
+    return this.ptyId;
+  }
+
+  /** What Claude says it's doing, or what it's asking. */
+  statusDetail(): string | undefined {
+    const entries = [...this.program.values()];
+    const e = entries.find((x) => x.state === "blocked") ?? this.program.get("") ?? entries[0];
+    return e?.msg || e?.title;
+  }
+
+  focus() {
+    this.term.focus();
   }
 
   /** Reads Claude Code's live status: follows /clear and /resume to the conversation
@@ -833,6 +845,7 @@ class Session {
     }
     const id = this.ptyId;
     const run = this.run;
+    yard.onInput(this);
     void invoke("pty_write", { id, data }).catch(() => {
       // The backend no longer has this process. Its exit notice normally follows
       // within a second; if it never does, show the session as ended rather than
@@ -877,6 +890,7 @@ class Session {
     this.tab.dataset.attention = "1";
     this.el.dataset.attention = "1";
     updateAttentionBadge();
+    yard.onAttention();
     if (!windowFocused) void desktopNotify(`${displayName(this.opts)}: Claude ${what}`, detail || dirOf(this.opts));
   }
 
@@ -886,6 +900,7 @@ class Session {
     delete this.tab.dataset.attention;
     delete this.el.dataset.attention;
     updateAttentionBadge();
+    yard.onAttention();
   }
 
   setBranch(branch: string | null) {
@@ -982,15 +997,17 @@ class Session {
     this.updateProgramStatus();
 
     try {
+      const saved = await invoke<boolean>("conversation_exists", { cwd: dirOf(this.opts), id: this.opts.conversationId }).catch(
+        () => false,
+      );
+      if (saved && this.opts.prompt) {
+        delete this.opts.prompt; // it has been given
+        saveWorkspace();
+      }
       const id = await invoke<number>("pty_spawn", {
         cwd: spawnDir,
-        args: buildArgs(
-          this.opts,
-          await invoke<boolean>("conversation_exists", { cwd: dirOf(this.opts), id: this.opts.conversationId }).catch(
-            () => false,
-          ),
-          createWorktree,
-        ),
+        args: buildArgs(this.opts, !!saved, createWorktree),
+        ...yard.spawnExtras(this),
         binary: settings.binary || null,
         cols: this.term.cols,
         rows: this.term.rows,
@@ -1003,6 +1020,7 @@ class Session {
         return;
       }
       this.ptyId = id;
+      yard.onStarted(this);
       if (this.pendingInput.length) this.write(this.pendingInput.splice(0).join(""));
       // The pane may have been resized while the process was starting (resize
       // events are dropped until we have an id), so sync the size once more.
@@ -1024,6 +1042,7 @@ class Session {
 
   private exited(code: number | null) {
     this.ptyId = null;
+    yard.onExit(this);
     if (this.disposed) return; // closed on purpose: no banner, no "session ended" alert
     if (this.banner) return; // already shown as ended
     if (this.restartPending) {
@@ -1256,6 +1275,7 @@ function activate(s: Session, focus = true) {
   if (prev !== s && !searchBar.hidden) moveSearchTo(s, prev);
   if (prev !== s && changesOpen()) scheduleChangesRefresh();
   if (prev !== s && docsOpen()) renderDocs(true);
+  if (prev !== s) yard.onActivate(s);
   s.showDocBadge();
   updateTopbar();
   if (!focus) return;
@@ -1275,6 +1295,7 @@ function chipsFor(o: LaunchOptions): HTMLSpanElement[] {
   const chips: [string, boolean, string?][] = [];
   if (o.model) chips.push([o.model[0].toUpperCase() + o.model.slice(1), false]);
   if (o.permissionMode) chips.push([PERM_LABELS[o.permissionMode] ?? o.permissionMode, o.permissionMode === "bypassPermissions"]);
+  if (o.conductor) chips.push(["Conductor", false, "This session can start and steer other sessions"]);
   if (o.conversation === "continue") chips.push(["Continued", false]);
   if (o.conversation === "resume") chips.push(["Resumed", false, o.resumeTitle]);
   return chips.map(([label, warn, title]) => {
@@ -1304,9 +1325,9 @@ function updateTopbar() {
 /** Sessions waiting on "End the session?", so a second click doesn't ask twice. */
 const closing = new Set<Session>();
 
-async function closeSession(s: Session) {
+async function closeSession(s: Session, force = false) {
   if (closing.has(s) || !sessions.includes(s)) return;
-  if (s.running) {
+  if (s.running && !force) {
     closing.add(s);
     const ok = await askToConfirm(`End the Claude session "${displayName(s.opts)}"?`, "End session");
     closing.delete(s);
@@ -1323,6 +1344,7 @@ async function closeSession(s: Session) {
     searchHome.appendChild(searchBar);
   }
   s.dispose();
+  yard.onClose(s);
   applyLayout();
   if (active === s) {
     const next = sessions[Math.min(i, sessions.length - 1)];
@@ -1337,15 +1359,22 @@ async function closeSession(s: Session) {
   saveWorkspace();
 }
 
-function startSession(opts: LaunchOptions) {
+/** Opens a session; in the `background`, the one you're in stays in front. */
+function startSession(opts: LaunchOptions, background = false): Session {
   pushRecent(opts.cwd);
+  yard.prepare(opts);
   const s = new Session(opts);
   sessions.push(s);
   applyLayout();
-  activate(s);
+  if (!background || !active) activate(s);
+  else {
+    updateTopbar();
+    saveWorkspace();
+  }
   void refreshBranch(s);
   // Wait a frame so the terminal has its real size before spawning.
   requestAnimationFrame(() => void assignConversation(s.opts).then(() => s.start()));
+  return s;
 }
 
 // ---------- workspace (reopened on launch) ----------
@@ -1473,10 +1502,29 @@ let limits: RateLimits | null = null;
 /** When Claude Code last reported the limits (ms). */
 let limitsAt = 0;
 
+/** Readings of the 5-hour limit over the last hour, for its pace. */
+let limitSamples: LimitSample[] = [];
+let paceWarned = 0;
+
 function noteLimits(l: RateLimits) {
   limits = l;
   limitsAt = Date.now();
+  if (l.five_hour) limitSamples = pushSample(limitSamples, limitsAt, l.five_hour.used_percentage);
   renderLimits();
+  // Once per window: the limit will be hit well before it resets.
+  const pace = limitPace();
+  if (pace && pace.mins <= 20 && l.five_hour && paceWarned !== l.five_hour.resets_at) {
+    paceWarned = l.five_hour.resets_at;
+    void desktopNotify("Plan limit ahead", `At this pace the 5-hour limit is used up in about ${fmtMinutes(pace.mins)}. Queued prompts wait for the reset.`);
+  }
+}
+
+/** When the 5-hour limit fills at the current pace, if that's before it resets. */
+function limitPace(): { mins: number } | null {
+  const w = limits?.five_hour;
+  const mins = minutesToFull(limitSamples, Date.now());
+  if (!w || mins == null || Date.now() + mins * 60_000 >= w.resets_at * 1000) return null;
+  return { mins };
 }
 
 type LimitRow = { label: string; cls: "five" | "week"; pct: number; resetsAt: number };
@@ -1573,6 +1621,13 @@ function renderLimitPop() {
     row.querySelector<SVGCircleElement>(".arc")!.style.strokeDasharray = `${r.pct} 100`;
     row.querySelector<HTMLElement>(".lp-bar i")!.style.width = `${r.pct}%`;
     row.querySelector(".lp-reset")!.textContent = `Resets ${left} · ${clock}`;
+    const pace = r.cls === "five" ? limitPace() : null;
+    if (pace) {
+      const p = document.createElement("div");
+      p.className = "lp-pace";
+      p.textContent = `At this pace: used up in about ${fmtMinutes(pace.mins)}`;
+      row.querySelector(".lp-main")!.appendChild(p);
+    }
     limitPop.appendChild(row);
   }
   const foot = document.createElement("div");
@@ -1856,6 +1911,7 @@ function openNewDialog(prefill?: string) {
   cwdInput.value = prefill ?? recentFolders()[0] ?? "";
   setSegment("#f-conv", lastLaunch.conversation);
   $<HTMLInputElement>("#f-worktree").checked = false;
+  $<HTMLInputElement>("#f-conductor").checked = false;
   $<HTMLInputElement>("#f-wt-name").value = "";
   applyFolderDefaults(cwdInput.value.trim());
   conversationsFor = "";
@@ -1928,6 +1984,7 @@ $<HTMLDialogElement>("#new-dialog").addEventListener("close", () => {
     resumeTitle: conversation === "resume" ? resumed?.title : undefined,
     cwd,
     worktree,
+    conductor: $<HTMLInputElement>("#f-conductor").checked || undefined,
   });
 });
 
@@ -1938,6 +1995,7 @@ function openSettings() {
   $<HTMLInputElement>("#s-font").value = String(settings.fontSize);
   $<HTMLInputElement>("#s-notify").checked = settings.notifications;
   $<HTMLInputElement>("#s-restore").checked = settings.restore;
+  $<HTMLInputElement>("#s-interlock").checked = settings.interlock !== false;
   setSegment("#s-theme", settings.theme);
   setSegment("#s-line", String(settings.lineHeight));
   $<HTMLSelectElement>("#s-termfont").value = settings.font;
@@ -1960,6 +2018,7 @@ $<HTMLDialogElement>("#settings-dialog").addEventListener("close", () => {
     theme: (getSegment("#s-theme") || "dark") as ThemePref,
     notifications: $<HTMLInputElement>("#s-notify").checked,
     restore: $<HTMLInputElement>("#s-restore").checked,
+    interlock: $<HTMLInputElement>("#s-interlock").checked,
     v: 4,
   };
   store.set("settings", settings);
@@ -2131,7 +2190,7 @@ async function checkCli() {
 
 function isAppShortcut(e: KeyboardEvent): boolean {
   const mod = isMac ? e.metaKey : e.ctrlKey && e.shiftKey;
-  if (mod && ["KeyT", "KeyW", "Comma", "Backslash", "KeyF", "Enter", "KeyB", "KeyK", "KeyG", "KeyD", "KeyJ", "KeyO"].includes(e.code))
+  if (mod && ["KeyT", "KeyW", "Comma", "Backslash", "KeyF", "Enter", "KeyB", "KeyK", "KeyG", "KeyD", "KeyJ", "KeyO", "KeyI", "KeyY", "KeyE"].includes(e.code))
     return true;
   if (e.ctrlKey && e.key === "Tab") return true;
   if (mod && /^Digit[1-9]$/.test(e.code)) return true;
@@ -2139,7 +2198,10 @@ function isAppShortcut(e: KeyboardEvent): boolean {
 }
 
 window.addEventListener("keydown", (e) => {
-  if (!isAppShortcut(e) || document.querySelector("dialog[open]")) return;
+  if (!isAppShortcut(e)) return;
+  // The inbox and the board close with the key that opens them.
+  const open = document.querySelector("dialog[open]");
+  if (open && !((e.code === "KeyI" && open.id === "inbox-dialog") || (e.code === "KeyY" && open.id === "board-dialog"))) return;
   e.preventDefault();
   if (e.code === "KeyT") openNewDialog();
   else if (e.code === "KeyW" && active) closeSession(active);
@@ -2151,6 +2213,9 @@ window.addEventListener("keydown", (e) => {
   else if (e.code === "KeyD" && active) toggleDocs();
   else if (e.code === "KeyJ") openBroadcast();
   else if (e.code === "KeyO") void openHistory();
+  else if (e.code === "KeyI") yard.openInbox();
+  else if (e.code === "KeyY") yard.openBoard();
+  else if (e.code === "KeyE" && active) yard.openQueue(active);
   else if (e.code === "Enter" && active) toggleZoom(active);
   else if (e.code === "Backslash") setLayout(LAYOUTS[(LAYOUTS.indexOf(layout) + 1) % LAYOUTS.length]);
   else if (e.key === "Tab" && active && sessions.length > 1) {
@@ -2197,6 +2262,21 @@ let shipBusy = false;
 
 let changesFor: Session | null = null;
 let changesSelected: string | null = null;
+
+/** A point the files can be compared with, or taken back to: saved before each prompt. */
+interface Checkpoint {
+  sha: string;
+  seq: number;
+  label: string;
+  atMs: number;
+}
+/** The checkpoint the panel compares with ("" = everything not committed yet). */
+let changesScope = "";
+/** The snapshot of the files as they are now, which a checkpoint is compared with. */
+let changesHead = "";
+let checkpointsShown = "";
+/** The diff on screen, for undoing one of its hunks. */
+let diffText = "";
 /** What the list and diff currently show, so unchanged refreshes skip rebuilding the DOM
  *  (re-rendering a large diff takes a few hundred ms on the UI thread). */
 let changesShown = "";
@@ -2243,6 +2323,8 @@ async function refreshChanges(reset: boolean) {
     changesShown = "";
     diffShown = "";
     changesState = null;
+    changesScope = "";
+    checkpointsShown = "";
     renderShip();
     renderReview();
     showShipMsg("");
@@ -2252,17 +2334,32 @@ async function refreshChanges(reset: boolean) {
   changesBusy = true;
   const t0 = performance.now();
   try {
-    const res = await invoke<GitChanges>("git_changes", { dir: dirOf(s.opts) });
+    let res = await invoke<GitChanges>("git_changes", { dir: dirOf(s.opts) });
     changesCostMs = performance.now() - t0;
     changesLast = performance.now();
     if (changesFor !== s) return;
     changesState = res;
     renderShip();
     $("#ch-title").textContent = `Changes · ${displayName(s.opts)}`;
-    info.textContent = res.files.length
-      ? `${res.files.length} file${res.files.length === 1 ? "" : "s"} changed${res.branch ? ` on ${res.branch}` : ""}`
-      : `No changes${res.branch ? ` on ${res.branch}` : ""}`;
-    const shown = JSON.stringify(res.files);
+    await showCheckpoints(s);
+    // Compared with a checkpoint: what changed since that prompt, committed or not.
+    let files = res.files;
+    let since = "";
+    if (changesScope) {
+      const r = await invoke<{ head: string; files: GitChange[] } | null>("git_changes_since", { dir: dirOf(s.opts), sha: changesScope }).catch(() => null);
+      if (changesFor !== s) return;
+      if (r) {
+        files = r.files;
+        changesHead = r.head;
+        since = " since that prompt";
+      } else changesScope = "";
+      renderScope();
+    }
+    info.textContent = files.length
+      ? `${files.length} file${files.length === 1 ? "" : "s"} changed${since}${res.branch ? ` on ${res.branch}` : ""}`
+      : `No changes${since}${res.branch ? ` on ${res.branch}` : ""}`;
+    res = { ...res, files };
+    const shown = changesScope + JSON.stringify(res.files);
     const listChanged = shown !== changesShown;
     changesShown = shown;
     if (listChanged) {
@@ -2280,7 +2377,11 @@ async function refreshChanges(reset: boolean) {
         li.querySelector(".nums")!.innerHTML = f.binary
           ? `<span class="bin">binary</span>`
           : `<span class="add">+${f.added ?? 0}</span><span class="del">−${f.removed ?? 0}</span>`;
-        li.title = f.path;
+        li.title = changesScope ? f.path : `${f.path}\nRight-click to discard its changes`;
+        li.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          if (!changesScope) void discardFile(s, f);
+        });
         li.addEventListener("click", () => {
           changesSelected = f.path;
           list.querySelectorAll("li").forEach((x) => x.classList.toggle("on", x === li));
@@ -2315,19 +2416,23 @@ async function refreshChanges(reset: boolean) {
 async function showDiff(s: Session, f: GitChange) {
   const pre = $("#ch-diff");
   pre.hidden = false;
-  const text = await invoke<string>("git_diff", { dir: dirOf(s.opts), path: f.path, untracked: f.status === "??" }).catch(
-    (e) => `Couldn't load the diff: ${e}`,
-  );
+  const text = await (changesScope
+    ? invoke<string>("git_diff_since", { dir: dirOf(s.opts), from: changesScope, to: changesHead, path: f.path })
+    : invoke<string>("git_diff", { dir: dirOf(s.opts), path: f.path, untracked: f.status === "??" })
+  ).catch((e) => `Couldn't load the diff: ${e}`);
   if (changesFor !== s || changesSelected !== f.path) return;
   const key = `${f.path}\0${text}`;
   if (key === diffShown) return; // unchanged since the last refresh
   diffShown = key;
+  diffText = text;
+  let lineNo = -1;
   const frag = document.createDocumentFragment();
   // Line numbers, from each hunk's header, so a comment can say where it is.
   let oldNo = 0;
   let newNo = 0;
   let inHunk = false;
   for (const line of text.split("\n")) {
+    lineNo++;
     const div = document.createElement("div");
     const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
     if (hunk) {
@@ -2347,10 +2452,128 @@ async function showDiff(s: Session, f: GitChange) {
       oldNo++;
     }
     div.textContent = line || " ";
+    if (hunk) {
+      const undo = document.createElement("button");
+      undo.type = "button";
+      undo.className = "hunk-revert";
+      undo.textContent = "Revert";
+      undo.title = "Undo this part of the change (a checkpoint is saved first)";
+      undo.dataset.at = String(lineNo);
+      div.appendChild(undo);
+    }
     frag.appendChild(div);
   }
   pre.replaceChildren(frag);
   showSavedComments(s, f.path);
+}
+
+// ---------- checkpoints, reverting a hunk, discarding a file ----------
+// A checkpoint is the files as they were before a prompt (the yard saves one each time
+// you send a prompt). The panel can compare with one, roll the files back to it, or
+// start a new work tree from it.
+
+async function showCheckpoints(s: Session) {
+  const list = (await invoke<Checkpoint[] | null>("git_checkpoints", { dir: dirOf(s.opts), key: yard.key(s) }).catch(() => null)) ?? [];
+  if (changesFor !== s) return;
+  const shown = JSON.stringify(list.map((c) => c.sha));
+  if (shown !== checkpointsShown) {
+    checkpointsShown = shown;
+    const sel = $<HTMLSelectElement>("#ch-scope");
+    sel.replaceChildren(new Option("All uncommitted changes", ""));
+    for (const c of list) {
+      const time = new Date(c.atMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const label = c.label.length > 46 ? `${c.label.slice(0, 45)}…` : c.label;
+      sel.append(new Option(`Since ${time} · ${label}`, c.sha));
+    }
+    if (!list.some((c) => c.sha === changesScope)) changesScope = "";
+    sel.value = changesScope;
+    $("#ch-scope-row").hidden = !list.length;
+  }
+  renderScope();
+}
+
+function renderScope() {
+  $("#ch-rollback").hidden = $("#ch-fork").hidden = !changesScope;
+  $<HTMLSelectElement>("#ch-scope").value = changesScope;
+}
+
+$("#ch-scope").addEventListener("change", () => {
+  changesScope = $<HTMLSelectElement>("#ch-scope").value;
+  changesSelected = null;
+  changesShown = "";
+  diffShown = "";
+  $("#ch-diff").hidden = true;
+  renderScope();
+  void refreshChanges(false);
+});
+
+$("#ch-rollback").addEventListener("click", async () => {
+  const s = changesFor;
+  const sha = changesScope;
+  if (!s || !sha) return;
+  if (!(await askToConfirm("Roll the files back to how they were before this prompt? What they are now is saved as a checkpoint first, so you can come back.", "Roll back"))) return;
+  try {
+    await invoke("git_rollback", { dir: dirOf(s.opts), key: yard.key(s), sha });
+    toast(s.el, "Rolled back. Tell Claude: its picture of the files is now out of date.");
+  } catch (err) {
+    showShipMsg(`Couldn't roll back: ${String(err)}`, true);
+  }
+  changesScope = "";
+  checkpointsShown = "";
+  void refreshChanges(false);
+});
+
+$("#ch-fork").addEventListener("click", async () => {
+  const s = changesFor;
+  const sha = changesScope;
+  if (!s || !sha) return;
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  const name = `fork-${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  try {
+    await invoke("git_worktree_add", { cwd: s.opts.cwd, name, from: sha });
+  } catch (err) {
+    return showShipMsg(`Couldn't branch off: ${String(err)}`, true);
+  }
+  startSession({
+    ...defaultsFor(s.opts.cwd),
+    cwd: s.opts.cwd,
+    conversation: "new",
+    worktree: name,
+    name: `${displayName(s.opts)} · fork`,
+    color: s.opts.color,
+  });
+});
+
+$("#ch-diff").addEventListener("click", async (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>(".hunk-revert");
+  const s = changesFor;
+  if (!btn || !s || !changesSelected) return;
+  const patch = hunkPatch(diffText, Number(btn.dataset.at));
+  if (!patch) return showShipMsg("This part can't be reverted on its own.", true);
+  btn.disabled = true;
+  try {
+    await yard.snapshot(s, `Before reverting part of ${basename(changesSelected)}`);
+    await invoke("git_revert_hunk", { dir: dirOf(s.opts), patch });
+    showShipMsg("Reverted that part. A checkpoint from just before is in the list above.");
+  } catch (err) {
+    showShipMsg(`Couldn't revert it: ${String(err).split("\n")[0]}`, true);
+  }
+  diffShown = "";
+  checkpointsShown = "";
+  void refreshChanges(false);
+});
+
+async function discardFile(s: Session, f: GitChange) {
+  if (!(await askToConfirm(`Discard the changes to ${f.path}? A checkpoint is saved first, so they can be brought back.`, "Discard"))) return;
+  try {
+    await yard.snapshot(s, `Before discarding ${basename(f.path)}`);
+    await invoke("git_discard_file", { dir: dirOf(s.opts), path: f.path, untracked: f.status === "??" });
+  } catch (err) {
+    showShipMsg(`Couldn't discard it: ${String(err).split("\n")[0]}`, true);
+  }
+  checkpointsShown = "";
+  void refreshChanges(false);
 }
 
 // ---------- review comments on the diff ----------
@@ -3068,6 +3291,7 @@ function paletteCommands(): PaletteItem[] {
   add(changesOpen() ? "Hide changes panel" : "Show changes panel", () => toggleChanges(), `${mod}G`, !!active);
   add(docsOpen() ? "Hide documents panel" : "Show documents panel", () => toggleDocs(), `${mod}D`, !!active);
   add("Search terminal", openSearch, `${mod}F`, !!active);
+  items.push(...yard.palette());
   if (active) {
     const a = active;
     add(`Rename / colour “${displayName(a.opts)}”…`, () => openSessionDialog(a));
@@ -3277,6 +3501,7 @@ void getCurrentWindow().onFocusChanged(({ payload: focused }) => {
   // Coming back to the window: type into the active session unless something else has focus.
   if (focused && active && !document.querySelector("dialog[open]") && !typingElsewhere()) active.term.focus();
   if (focused && active) active.clearAttention();
+  if (focused) yard.onFocus();
   if (focused && changesOpen()) scheduleChangesRefresh();
 });
 
@@ -3362,6 +3587,33 @@ function toggleSidebar() {
 
 $("#sidebar-toggle").addEventListener("click", toggleSidebar);
 applySidebar();
+
+const host: Host = {
+  sessions,
+  active: () => active,
+  focused: () => windowFocused,
+  activate: (s) => activate(s as Session),
+  start: startSession,
+  close: (s, force) => closeSession(s as Session, force),
+  save: saveWorkspace,
+  toast,
+  confirm: askToConfirm,
+  name: (s) => displayName(s.opts),
+  dir: (s) => dirOf(s.opts),
+  defaultsFor: (cwd) => {
+    const d = defaultsFor(cwd);
+    return { model: d.model, permissionMode: d.permissionMode, extra: d.extra };
+  },
+  stateLabel: (s) => stateLabel(s.state, s.blockedKind()),
+  limits: () => limits,
+  notify: (title, body) => void desktopNotify(title, body),
+  openChanges: () => toggleChanges(true),
+  setLayout: (l) => setLayout(l as Layout),
+  interlock: () => settings.interlock !== false,
+  contextPct: (s) => contextOf(s as Session)?.pct ?? null,
+  colors: SESSION_COLORS,
+};
+yard = initYard(host);
 
 applyTheme();
 showEmpty();
