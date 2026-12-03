@@ -20,7 +20,7 @@ import { getVersion } from "@tauri-apps/api/app";
 
 import { type Doc, type Todo, todoSummary, docDetail, docKey, docName, firstHeading, isArtifactUrl, needsClaudeRuntime, pageTitle, pageTitles, previewUrl, renderMarkdown } from "./docs";
 import { SEARCH_DECORATIONS, TERMINAL_THEMES, type ThemeName } from "./themes";
-import { type ConversationMode, type Host, type LaunchOptions, type Sess, type Yard, initYard } from "./features";
+import { type ConversationMode, type Host, type LaunchOptions, type Sess, type Yard, initYard } from "./yard/index";
 import { type LimitSample, fmtMinutes, hunkPatch, minutesToFull, pushSample } from "./yard";
 
 // ---------- persisted settings ----------
@@ -47,7 +47,7 @@ interface Settings {
   interlock?: boolean;
 }
 
-/** The yard's features (src/features.ts); set up before any session exists. */
+/** The yard's features (src/yard/); set up before any session exists. */
 let yard: Yard;
 
 /** The folder a session runs in: its worktree if it has one, else the chosen folder. */
