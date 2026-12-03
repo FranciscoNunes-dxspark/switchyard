@@ -29,6 +29,10 @@
       <symbol id="i-doc" viewBox="0 0 16 16"><path d="M9.5 1.5H4A1.5 1.5 0 0 0 2.5 3v10A1.5 1.5 0 0 0 4 14.5h8a1.5 1.5 0 0 0 1.5-1.5V5.5zM9.5 1.5v4h4M5.5 8.5h5M5.5 11h3.5" /></symbol>
       <symbol id="i-broadcast" viewBox="0 0 16 16"><circle cx="8" cy="8" r="1.6" /><path d="M5.2 5.2a4 4 0 0 0 0 5.6M10.8 5.2a4 4 0 0 1 0 5.6M3.1 3.1a7 7 0 0 0 0 9.8M12.9 3.1a7 7 0 0 1 0 9.8" /></symbol>
       <symbol id="i-command" viewBox="0 0 16 16"><path d="M6 6h4v4H6zM6 6V4.5A1.5 1.5 0 1 0 4.5 6H6M10 6V4.5A1.5 1.5 0 1 1 11.5 6H10M6 10v1.5A1.5 1.5 0 1 1 4.5 10H6M10 10v1.5a1.5 1.5 0 1 0 1.5-1.5H10" /></symbol>
+      <symbol id="i-inbox" viewBox="0 0 16 16"><path d="M2.5 9.5l1.7-5.3c.2-.5.6-.7 1-.7h5.6c.4 0 .8.2 1 .7l1.7 5.3v2.5c0 .6-.4 1-1 1h-9c-.6 0-1-.4-1-1zM2.5 9.5h3.2c.2 1 1.1 1.7 2.3 1.7s2.1-.7 2.3-1.7h3.2" /></symbol>
+      <symbol id="i-board" viewBox="0 0 16 16"><rect x="2.5" y="3" width="11" height="10" rx="1.5" /><path d="M6.2 3v6.5M9.8 3v8.5" /></symbol>
+      <symbol id="i-queue" viewBox="0 0 16 16"><path d="M3 4.5h7M3 8h7M3 11.5h4.5M11 9.5l2.5 2-2.5 2z" /></symbol>
+      <symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 2.5l6 10.5H2zM8 6.8v3M8 11.6v.1" /></symbol>
       <symbol id="i-logo" viewBox="0 0 32 32"><path d="M4 22H9C16 22 16 10 23 10H28" /><path d="M4 10H11" /><path d="M21 22H28" /></symbol>
     </svg>
 
@@ -70,6 +74,8 @@
       <div id="drag-strip" class="drag-strip" data-tauri-drag-region hidden></div>
       <div id="topbar" data-tauri-drag-region hidden>
         <span id="tb-split-label" class="tb-split-label" data-tauri-drag-region></span>
+        <button id="tb-inbox" class="icon-btn tb-inbox" title="Inbox"><svg class="ic"><use href="#i-inbox" /></svg><b id="inbox-count" hidden></b></button>
+        <button id="tb-board" class="icon-btn" title="Board"><svg class="ic"><use href="#i-board" /></svg></button>
         <button id="tb-broadcast" class="icon-btn" title="Broadcast a prompt"><svg class="ic"><use href="#i-broadcast" /></svg></button>
         <button id="tb-changes" class="icon-btn" title="Changes"><svg class="ic"><use href="#i-diff" /></svg></button>
         <button id="tb-docs" class="icon-btn" title="Documents"><svg class="ic"><use href="#i-doc" /></svg></button>
@@ -107,6 +113,11 @@
           <button id="ch-refresh" class="icon-btn" title="Refresh"><svg class="ic"><use href="#i-restart" /></svg></button>
           <button id="ch-close" class="icon-btn" title="Close"><svg class="ic"><use href="#i-x" /></svg></button>
         </header>
+        <div id="ch-scope-row" class="ch-scope" hidden>
+          <select id="ch-scope" class="select" title="Compare with the files as they were before a prompt"></select>
+          <button id="ch-rollback" class="btn small" title="Put the files back as they were before this prompt" hidden>Roll back</button>
+          <button id="ch-fork" class="btn small" title="Start a new work tree and session from the files as they were then" hidden>Branch off</button>
+        </div>
         <div id="ch-info" class="ch-info"></div>
         <ul id="ch-files" class="ch-files"></ul>
         <pre id="ch-diff" class="ch-diff" hidden></pre>
@@ -202,6 +213,14 @@
           <span id="f-wt-hint" class="hint"></span>
         </div>
         <div class="field">
+          <label class="toggle">
+            <input type="checkbox" id="f-conductor" />
+            <span class="switch"></span>
+            <span>Conductor: may start and steer other sessions</span>
+          </label>
+          <span class="hint">Adds Switchyard's tools to this session, so Claude can split a task across new sessions, send them prompts and read their results. Each use still asks your permission.</span>
+        </div>
+        <div class="field">
           <span class="label">Extra arguments</span>
           <input id="f-extra" class="mono" placeholder="--add-dir ../shared --verbose" spellcheck="false" />
           <span id="f-defaults-hint" class="hint"></span>
@@ -267,6 +286,11 @@
           <input type="checkbox" id="s-notify" />
           <span class="switch"></span>
           <span>Notify me when a background session needs attention</span>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" id="s-interlock" />
+          <span class="switch"></span>
+          <span>Interlocking: keep two sessions from editing the same file at once</span>
         </label>
         <menu>
           <button type="button" class="btn cancel">Cancel</button>
@@ -351,6 +375,139 @@
       </form>
     </dialog>
 
+    <dialog id="inbox-dialog" class="wide inbox" tabindex="-1">
+      <h2>Inbox</h2>
+      <span class="hint">Everything waiting on you. <kbd>↑</kbd><kbd>↓</kbd> move · <kbd>Y</kbd> allow · <kbd>A</kbd> always allow · <kbd>N</kbd> deny · <kbd>D</kbd> dismiss · <kbd>↵</kbd> open the session</span>
+      <ul id="in-list" class="in-list"></ul>
+      <details class="in-rules">
+        <summary id="in-rules-count"></summary>
+        <ul id="in-rules-list"></ul>
+        <form id="in-rule-form" class="in-rule-form">
+          <input id="in-rule-tool" value="Bash" placeholder="Tool" spellcheck="false" autocomplete="off" aria-label="Tool" />
+          <input id="in-rule-pattern" class="mono" placeholder="npm run *   (other tools: a path, or empty for any)" spellcheck="false" autocomplete="off" aria-label="Command or path" />
+          <select id="in-rule-scope" class="select" aria-label="Where it applies">
+            <option id="in-rule-here" value="here"></option>
+            <option value="">Everywhere</option>
+          </select>
+          <button class="btn small">Add rule</button>
+        </form>
+        <span id="in-rule-hint" class="hint"></span>
+        <span class="hint">A rule answers a permission request before you're asked, in every session of its project. "Always" on a request adds one.</span>
+      </details>
+      <menu>
+        <button type="button" class="btn cancel">Close</button>
+      </menu>
+    </dialog>
+
+    <dialog id="board-dialog" class="board">
+      <div id="bd-cols" class="bd-cols"></div>
+    </dialog>
+
+    <dialog id="race-dialog">
+      <form method="dialog" id="race-form">
+        <h2>Race</h2>
+        <span class="hint">The same prompt in several work trees at once. Compare what each lane made, keep the best, and the rest are deleted.</span>
+        <div class="field">
+          <span class="label">Project folder (a git repository)</span>
+          <input id="rc-cwd" class="mono" placeholder="/path/to/project" spellcheck="false" />
+        </div>
+        <div class="field">
+          <span class="label">Prompt</span>
+          <textarea id="rc-text" rows="5" placeholder="What every lane should do" spellcheck="false"></textarea>
+        </div>
+        <div class="field">
+          <span class="label">Lanes</span>
+          <div id="rc-lanes" class="rc-lanes"></div>
+          <div><button type="button" id="rc-add" class="btn small">Add a lane</button></div>
+          <span id="rc-hint" class="hint warn"></span>
+        </div>
+        <menu>
+          <button type="button" class="btn cancel">Cancel</button>
+          <button value="ok" class="btn primary">Start the race</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="race-results" class="wide">
+      <h2>Race results</h2>
+      <div id="rr-body" class="rr-body"></div>
+      <menu>
+        <button type="button" class="btn cancel">Close</button>
+      </menu>
+    </dialog>
+
+    <dialog id="train-dialog" class="wide">
+      <h2>Merge train</h2>
+      <span class="hint">Lands finished work trees one after another: each is rebased onto the main work tree's branch, checked, then fast-forwarded. If something's in the way (uncommitted changes, conflicts, a failing check), its own session's Claude is asked to sort it out.</span>
+      <ul id="tr-list" class="tr-list"></ul>
+      <label class="toggle">
+        <input type="checkbox" id="tr-check" checked />
+        <span class="switch"></span>
+        <span id="tr-check-label">Run the check first</span>
+      </label>
+      <menu>
+        <button type="button" class="btn cancel">Close</button>
+        <button type="button" id="tr-go" class="btn primary">Start the train</button>
+      </menu>
+    </dialog>
+
+    <dialog id="project-dialog">
+      <form method="dialog">
+        <h2>Project settings</h2>
+        <span id="pj-cwd" class="hint mono"></span>
+        <div class="field">
+          <span class="label">Check command</span>
+          <input id="pj-check" class="mono" placeholder="npm test" spellcheck="false" />
+          <span class="hint">Says whether the work is good: tests, a build, a linter. Used after turns (a session's queue), by races and by the merge train.</span>
+        </div>
+        <div class="field">
+          <span class="label">Work tree setup</span>
+          <textarea id="pj-setup" class="mono" rows="3" placeholder="npm install" spellcheck="false"></textarea>
+          <span class="hint">Runs once in each new work tree, in your shell. $SWITCHYARD_ROOT is the main folder; $PORT is the session's port.</span>
+        </div>
+        <div class="field">
+          <span class="label">Files to copy into new work trees</span>
+          <input id="pj-copy" class="mono" placeholder=".env, .env.local" spellcheck="false" />
+          <span class="hint">Files git doesn't track but the project needs. Copied from the main folder when they exist.</span>
+        </div>
+        <div class="field">
+          <span class="label">First port</span>
+          <input id="pj-port" type="number" min="1024" max="64999" placeholder="Off" />
+          <span class="hint">Each work tree session gets its own PORT, counting up from here, so dev servers don't collide.</span>
+        </div>
+        <menu>
+          <button type="button" class="btn cancel">Cancel</button>
+          <button value="ok" class="btn primary">Save</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="crew-dialog">
+      <form method="dialog">
+        <h2>Save a crew</h2>
+        <span class="hint">A crew reopens these sessions (folder, model, permissions, name and colour) in one go, each with a new conversation.</span>
+        <div class="field">
+          <span class="label">Name</span>
+          <input id="cw-name" required spellcheck="false" />
+        </div>
+        <ul id="cw-list" class="cw-list"></ul>
+        <menu>
+          <button type="button" class="btn cancel">Cancel</button>
+          <button value="ok" class="btn primary">Save</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="standup-dialog" class="wide">
+      <h2>Standup</h2>
+      <div id="su-body" class="su-body"></div>
+      <menu>
+        <button type="button" class="btn cancel">Close</button>
+        <button type="button" id="su-write" class="btn" title="Ask Claude for a written standup (uses a little of your plan)" hidden>Write it up</button>
+        <button type="button" id="su-copy" class="btn">Copy as markdown</button>
+      </menu>
+    </dialog>
+
     <div id="update-toast" class="update-toast" hidden>
       <span class="ut-mark"><svg><use href="#i-logo" /></svg></span>
       <span class="ut-text"></span>
@@ -367,5 +524,6 @@
     </div>
     <div id="limit-pop" class="limit-pop" role="tooltip" hidden></div>
     <div id="todo-pop" class="limit-pop todo-pop" hidden></div>
+    <div id="yard-pop" class="limit-pop yard-pop" hidden></div>
   </body>
 </html>

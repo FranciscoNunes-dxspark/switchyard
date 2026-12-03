@@ -52,7 +52,7 @@ fn text_of(content: &Value) -> Option<String> {
 
 /// A real typed prompt, as opposed to tool results, slash-command wrappers
 /// and other bookkeeping entries.
-fn prompt_text(entry: &Value) -> Option<String> {
+pub(crate) fn prompt_text(entry: &Value) -> Option<String> {
     if entry.get("type")?.as_str()? != "user" || entry.get("isMeta").and_then(Value::as_bool) == Some(true) {
         return None;
     }

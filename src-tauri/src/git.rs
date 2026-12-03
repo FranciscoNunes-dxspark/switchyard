@@ -8,7 +8,7 @@ use std::process::Command;
 use serde::Serialize;
 
 /// The folder containing `.git` (a directory, or a file for worktrees/submodules).
-fn repo_root(cwd: &Path) -> Option<PathBuf> {
+pub(crate) fn repo_root(cwd: &Path) -> Option<PathBuf> {
     let mut dir = cwd.to_path_buf();
     loop {
         if dir.join(".git").exists() {
@@ -24,11 +24,11 @@ fn repo_root(cwd: &Path) -> Option<PathBuf> {
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeInfo {
     /// The repository's root folder.
-    root: String,
+    pub(crate) root: String,
     /// Where `claude --worktree <name>` puts the worktree.
-    path: String,
+    pub(crate) path: String,
     /// Whether it exists yet (Claude Code creates it on first start).
-    exists: bool,
+    pub(crate) exists: bool,
 }
 
 /// Where Claude Code's `--worktree <name>` lives for the repository containing `cwd`:
@@ -44,11 +44,11 @@ pub fn worktree_info(cwd: String, name: String) -> Option<WorktreeInfo> {
     })
 }
 
-fn git(dir: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn git(dir: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     run_git(git_command(dir, args))
 }
 
-fn git_command(dir: &str, args: &[&str]) -> Command {
+pub(crate) fn git_command(dir: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args).stdin(std::process::Stdio::null());
     // Keep git's output stable and free of pagers/colour regardless of user config.
@@ -61,7 +61,7 @@ fn git_command(dir: &str, args: &[&str]) -> Command {
     cmd
 }
 
-fn run_git(mut cmd: Command) -> Result<Vec<u8>, String> {
+pub(crate) fn run_git(mut cmd: Command) -> Result<Vec<u8>, String> {
     let out = cmd.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             "git isn't installed (or isn't on PATH)".to_string()
@@ -79,12 +79,40 @@ fn run_git(mut cmd: Command) -> Result<Vec<u8>, String> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
-    path: String,
+    pub(crate) path: String,
     /// Two-letter porcelain status, e.g. " M", "A ", "??", " D", "R ".
-    status: String,
-    added: Option<u64>,
-    removed: Option<u64>,
-    binary: bool,
+    pub(crate) status: String,
+    pub(crate) added: Option<u64>,
+    pub(crate) removed: Option<u64>,
+    pub(crate) binary: bool,
+}
+
+/// Added and removed line counts per path, from `git diff --numstat -z -M` output
+/// (both `None` for a binary file).
+pub(crate) fn numstat_counts(numstat: &[u8]) -> std::collections::HashMap<String, (Option<u64>, Option<u64>)> {
+    let mut counts = std::collections::HashMap::new();
+    let mut it = numstat.split(|&b| b == 0).peekable();
+    while let Some(rec) = it.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(rec);
+        let mut parts = s.splitn(3, '\t');
+        let (a, r, p) = (parts.next(), parts.next(), parts.next());
+        let path = match p {
+            // A rename: "a\tr\t" then old and new paths as separate records.
+            Some("") => {
+                let _old = it.next();
+                it.next().map(|n| String::from_utf8_lossy(n).into_owned())
+            }
+            Some(p) => Some(p.to_string()),
+            None => None,
+        };
+        if let Some(path) = path {
+            counts.insert(path, (a.and_then(|v| v.parse::<u64>().ok()), r.and_then(|v| v.parse::<u64>().ok())));
+        }
+    }
+    counts
 }
 
 #[derive(Serialize)]
@@ -123,28 +151,7 @@ pub async fn git_changes(dir: String) -> Result<Changes, String> {
         // numstat against HEAD; a repository without commits yet has no HEAD.
         let numstat = git(&dir, &["diff", "HEAD", "--numstat", "-z", "-M"]).unwrap_or_default();
 
-        let mut counts = std::collections::HashMap::new();
-        let mut it = numstat.split(|&b| b == 0).peekable();
-        while let Some(rec) = it.next() {
-            if rec.is_empty() {
-                continue;
-            }
-            let s = String::from_utf8_lossy(rec);
-            let mut parts = s.splitn(3, '\t');
-            let (a, r, p) = (parts.next(), parts.next(), parts.next());
-            let path = match p {
-                // A rename: "a\tr\t" then old and new paths as separate records.
-                Some("") => {
-                    let _old = it.next();
-                    it.next().map(|n| String::from_utf8_lossy(n).into_owned())
-                }
-                Some(p) => Some(p.to_string()),
-                None => None,
-            };
-            if let Some(path) = path {
-                counts.insert(path, (a.and_then(|v| v.parse::<u64>().ok()), r.and_then(|v| v.parse::<u64>().ok())));
-            }
-        }
+        let counts = numstat_counts(&numstat);
 
         let mut files = Vec::new();
         let mut recs = status.split(|&b| b == 0);
@@ -188,11 +195,24 @@ pub async fn git_changes(dir: String) -> Result<Changes, String> {
 
 const MAX_DIFF: usize = 512 * 1024;
 
+/// Cuts a diff too long to show (on a character boundary) and says so.
+pub(crate) fn truncate_diff(mut text: String) -> String {
+    if text.len() > MAX_DIFF {
+        let mut cut = MAX_DIFF;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n… (diff truncated)\n");
+    }
+    text
+}
+
 /// The unified diff of one file against HEAD (an untracked file shows as all added).
 #[tauri::command]
 pub async fn git_diff(dir: String, path: String, untracked: bool) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut text = if untracked {
+        let text = if untracked {
             let full = Path::new(&dir).join(&path);
             let data = std::fs::read(&full).map_err(|e| e.to_string())?;
             if data.contains(&0) {
@@ -212,15 +232,7 @@ pub async fn git_diff(dir: String, path: String, untracked: bool) -> Result<Stri
                 .or_else(|_| git(&dir, &["diff", "--cached", "--", &path]))?;
             String::from_utf8_lossy(&bytes).into_owned()
         };
-        if text.len() > MAX_DIFF {
-            let mut cut = MAX_DIFF;
-            while !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            text.truncate(cut);
-            text.push_str("\n… (diff truncated)\n");
-        }
-        Ok(text)
+        Ok(truncate_diff(text))
     })
     .await
     .map_err(|e| e.to_string())?

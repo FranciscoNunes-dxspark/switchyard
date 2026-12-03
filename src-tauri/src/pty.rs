@@ -173,10 +173,15 @@ fn own_status_line(cwd: &Path) -> Option<serde_json::Value> {
 /// id (it changes on /clear and /resume), the model, the context window and how full
 /// it is, and the plan's usage limits. We give it a status line that saves that JSON
 /// to `status_file` (named in $CLAUDE_DESK_STATUS) and then runs the user's own status
-/// line, if any, on the same input, so theirs keeps working. Returns the settings file
-/// to pass with `--settings`.
-fn status_settings(cwd: &Path, dir: &Path, id: u32) -> Option<PathBuf> {
-    let own = own_status_line(cwd);
+/// line, if any, on the same input, so theirs keeps working. The same file registers
+/// the bridge's hooks (`bridge::hook_settings`), run through `exe`, this program.
+/// Returns the settings file to pass with `--settings`.
+///
+/// `base` is the settings the user passed with `--settings` themselves (see
+/// `take_user_settings`): everything in it is kept, its status line is the one wrapped,
+/// and the bridge's hooks are added after its own.
+fn status_settings(cwd: &Path, dir: &Path, id: u32, exe: Option<&str>, base: Option<serde_json::Value>) -> Option<PathBuf> {
+    let own = base.as_ref().and_then(|b| b.get("statusLine").cloned()).or_else(|| own_status_line(cwd));
     let own_cmd = own.as_ref().and_then(|v| v.get("command")).and_then(|c| c.as_str()).filter(|c| !c.trim().is_empty());
     let command = match own_cmd {
         Some(c) => format!("tee \"$CLAUDE_DESK_STATUS\" | ( {c}\n)"),
@@ -189,8 +194,45 @@ fn status_settings(cwd: &Path, dir: &Path, id: u32) -> Option<PathBuf> {
         }
     }
     let path = dir.join(format!("settings-{}-{id}.json", std::process::id()));
-    std::fs::write(&path, serde_json::json!({ "statusLine": line }).to_string()).ok()?;
+    let mut settings = base.filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    settings["statusLine"] = line;
+    if let Some(exe) = exe {
+        let ours = crate::bridge::hook_settings(exe);
+        if !settings.get("hooks").is_some_and(serde_json::Value::is_object) {
+            settings["hooks"] = serde_json::json!({});
+        }
+        for (event, entries) in ours.as_object().into_iter().flatten() {
+            let list = &mut settings["hooks"][event];
+            if !list.is_array() {
+                *list = serde_json::json!([]);
+            }
+            if let (Some(list), Some(entries)) = (list.as_array_mut(), entries.as_array()) {
+                list.extend(entries.iter().cloned());
+            }
+        }
+    }
+    crate::bridge::write_private(&path, &settings.to_string()).ok()?;
     Some(path)
+}
+
+/// Takes a `--settings <file or JSON>` the user wrote in the session's extra arguments
+/// out of `args` and returns what it holds, so it can be merged into the one settings
+/// file Claude Code is given. When it can't be read the arguments are left as they
+/// are (and Claude Code reports the problem).
+fn take_user_settings(args: &mut Vec<String>, cwd: &Path) -> Option<serde_json::Value> {
+    let at = args.iter().position(|a| a == "--settings" || a.starts_with("--settings="))?;
+    let (value, len) = match args[at].strip_prefix("--settings=") {
+        Some(v) => (v.to_string(), 1),
+        None => (args.get(at + 1)?.clone(), 2),
+    };
+    let parsed = if value.trim_start().starts_with('{') {
+        serde_json::from_str::<serde_json::Value>(&value).ok()
+    } else {
+        std::fs::read_to_string(cwd.join(&value)).ok().and_then(|t| serde_json::from_str(&t).ok())
+    }
+    .filter(serde_json::Value::is_object)?;
+    args.drain(at..at + len);
+    Some(parsed)
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -199,7 +241,7 @@ fn home_dir() -> Option<PathBuf> {
 
 /// GUI apps (especially on macOS) start with a minimal PATH. Prepend the places
 /// Claude Code is usually installed so `claude` resolves without shell config.
-fn augmented_path() -> String {
+pub(crate) fn augmented_path() -> String {
     let sep = if cfg!(windows) { ";" } else { ":" };
     let mut parts: Vec<String> = Vec::new();
     if let Some(home) = home_dir() {
@@ -237,7 +279,7 @@ fn find_windows_exe(path: &str, exists: impl Fn(&Path) -> bool) -> Option<PathBu
 /// Returns (program, argv) that launches claude with `args`.
 /// With an explicit binary we exec it directly. Otherwise we go through the
 /// user's login shell so their PATH (nvm, asdf, ...) is honoured.
-fn launch_spec(binary: Option<&str>, args: &[String]) -> (String, Vec<String>) {
+pub(crate) fn launch_spec(binary: Option<&str>, args: &[String]) -> (String, Vec<String>) {
     if let Some(bin) = binary.filter(|b| !b.trim().is_empty()) {
         return (bin.trim().to_string(), args.to_vec());
     }
@@ -301,9 +343,12 @@ fn spawn_resizer(master: Box<dyn MasterPty + Send>) -> mpsc::Sender<PtySize> {
 pub fn pty_spawn(
     app: AppHandle,
     state: State<'_, PtyState>,
+    bridge: State<'_, crate::bridge::Bridge>,
     cwd: String,
     args: Vec<String>,
     binary: Option<String>,
+    env: Option<HashMap<String, String>>,
+    conductor: Option<bool>,
     cols: u16,
     rows: u16,
     on_data: Channel<InvokeResponseBody>,
@@ -315,14 +360,31 @@ pub fn pty_spawn(
         .map_err(|e| format!("failed to open pty: {e}"))?;
 
     let id = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    // Claude Code's live status, unless the user passes settings of their own.
+    // Claude Code's live status and the bridge's hooks, merged with settings the user passes.
     let dir = std::env::temp_dir().join("switchyard");
     let status_file = dir.join(format!("status-{}-{id}.json", std::process::id()));
-    let settings_file = (!args.iter().any(|a| a == "--settings"))
-        .then(|| std::fs::create_dir_all(&dir).ok())
-        .flatten()
-        .and_then(|_| status_settings(Path::new(&cwd), &dir, id));
+    let dir_ok = std::fs::create_dir_all(&dir).is_ok();
+    // This program, which the hooks and the conductor's MCP server run as a helper.
+    let exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned());
+    // ...through the small helper program beside it, when it's there (it starts much faster).
+    let exe = exe.map(|e| crate::bridge::helper_program(&e).unwrap_or(e));
     let mut args = args;
+    let user_settings = take_user_settings(&mut args, Path::new(&cwd));
+    let settings_file = (dir_ok && !args.iter().any(|a| a == "--settings" || a.starts_with("--settings=")))
+        .then(|| status_settings(Path::new(&cwd), &dir, id, exe.as_deref(), user_settings))
+        .flatten();
+    // A conductor session gets Switchyard's tools, unless the user set up MCP themselves.
+    let mcp_file = (dir_ok && conductor == Some(true) && !args.iter().any(|a| a == "--mcp-config"))
+        .then_some(exe.as_deref())
+        .flatten()
+        .and_then(|exe| {
+            let path = dir.join(format!("mcp-{}-{id}.json", std::process::id()));
+            let config = crate::bridge::mcp_config(exe, bridge.port(), bridge.token(), id);
+            crate::bridge::write_private(&path, &config.to_string()).ok().map(|_| path)
+        });
+    if let Some(f) = &mcp_file {
+        args.splice(0..0, ["--mcp-config".to_string(), f.to_string_lossy().into_owned()]);
+    }
     if let Some(f) = &settings_file {
         args.splice(0..0, ["--settings".to_string(), f.to_string_lossy().into_owned()]);
     }
@@ -336,6 +398,14 @@ pub fn pty_spawn(
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "Switchyard");
     cmd.env("CLAUDE_DESK_STATUS", &status_file);
+    // Where the hooks (and anything else Claude starts) find the app: see `bridge`.
+    cmd.env("SWITCHYARD_PORT", bridge.port().to_string());
+    cmd.env("SWITCHYARD_TOKEN", bridge.token());
+    cmd.env("SWITCHYARD_SESSION", id.to_string());
+    // The session's own variables (e.g. its PORT) come last, so they win.
+    for (key, value) in env.iter().flatten() {
+        cmd.env(key, value);
+    }
 
     let mut child = pair
         .slave
@@ -375,6 +445,9 @@ pub fn pty_spawn(
         if let Some(f) = settings_file {
             let _ = std::fs::remove_file(f);
             let _ = std::fs::remove_file(status_file);
+        }
+        if let Some(f) = mcp_file {
+            let _ = std::fs::remove_file(f);
         }
     });
 
@@ -506,8 +579,10 @@ mod tests {
 
         // No status line of the user's: just save the input.
         let status = dir.join("s1.json");
-        let settings = status_settings(&proj, &dir, 1).unwrap();
+        let settings = status_settings(&proj, &dir, 1, None, None).unwrap();
         assert_eq!(run_status_line(&settings, &status, input), "");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert!(v.get("hooks").is_none());
         assert_eq!(std::fs::read_to_string(&status).unwrap(), input);
 
         // The project's own status line still runs and gets the same input.
@@ -517,12 +592,34 @@ mod tests {
         )
         .unwrap();
         let status = dir.join("s2.json");
-        let settings = status_settings(&proj, &dir, 2).unwrap();
+        let settings = status_settings(&proj, &dir, 2, Some("/opt/switchyard"), None).unwrap();
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!(v["statusLine"]["padding"], 2);
+        // The bridge's hooks ride along in the same file.
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "\"/opt/switchyard\" hook");
         let out = run_status_line(&settings, &status, input);
         assert_eq!(out.split_whitespace().collect::<String>(), format!("mine:{}", input.len()));
         assert_eq!(std::fs::read_to_string(&status).unwrap(), input);
+
+        // Settings the user passes themselves are merged, not replaced or dropped.
+        std::fs::write(proj.join("mine.json"), r#"{"model":"opus","statusLine":{"type":"command","command":"echo theirs"},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}"#).unwrap();
+        for form in [vec!["--model", "x", "--settings", "mine.json", "-c"], vec!["--model", "x", "--settings=mine.json", "-c"]] {
+            let mut args: Vec<String> = form.into_iter().map(String::from).collect();
+            let base = take_user_settings(&mut args, &proj).unwrap();
+            assert_eq!(args, ["--model", "x", "-c"]);
+            let settings = status_settings(&proj, &dir, 3, Some("/opt/switchyard"), Some(base)).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            assert_eq!(v["model"], "opus");
+            assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
+            assert_eq!(v["hooks"]["Stop"][1]["hooks"][0]["command"], "\"/opt/switchyard\" hook");
+            assert!(v["hooks"]["PreToolUse"].is_array());
+            assert_eq!(run_status_line(&settings, &status, input).trim(), "theirs");
+        }
+        // Inline JSON works too; something unreadable is left for Claude Code to report.
+        let mut args = vec!["--settings".to_string(), r#"{"model":"haiku"}"#.to_string()];
+        assert_eq!(take_user_settings(&mut args, &proj).unwrap()["model"], "haiku");
+        let mut args = vec!["--settings".to_string(), "missing.json".to_string()];
+        assert!(take_user_settings(&mut args, &proj).is_none() && args.len() == 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

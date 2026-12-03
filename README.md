@@ -53,6 +53,62 @@ The app adds a window around it:
 - **CLI status** – shows the detected Claude Code version, or "CLI not found"
 - **Shift+Enter** inserts a newline in the prompt; links are clickable
 
+### Running many sessions at once
+
+Switchyard also listens to each session (through Claude Code's own hooks, see
+[How the app hears from Claude](#how-the-app-hears-from-claude)), which is what these are built on:
+
+- **Inbox** (⌘I / Ctrl+Shift+I) – every permission request and alert from every session in one list.
+  Answer without switching: **Y** allow, **A** always allow, **N** deny, **↵** open the session. The
+  same request also shows as a bar in its pane. *Always allow* saves a rule (this exact command, or this
+  tool, in this project) that answers the same request in any session from then on; the rules are
+  listed, and removable, at the bottom of the inbox, where you can also write one by hand: a tool and
+  a command or its start (`npm run *`), for this project or everywhere. A command with `;`, `&&`, a
+  pipe or a redirect never matches a prefix rule.
+- **Prompt queue** (⌘E / Ctrl+Shift+E) – line up prompts for a session; each is sent when the turn
+  before it ends. With a **check command** set for the project, the session can run it after every
+  turn and hand a failure straight back to Claude (up to three times in a row), and pass a finished
+  turn to a **reviewer** session.
+- **Night shift** – the plan-limit popover shows how long the limit lasts at the current pace. When
+  a limit is used up, queued prompts wait and go out a minute after it resets.
+- **Race** – one prompt in two to four work trees at once, optionally on different models. *Race
+  results* compares what each lane changed (and its check result); keeping one closes the others and
+  deletes their work trees.
+- **Merge train** – lands finished work trees one after another: rebase onto the main work tree's
+  branch, run the check, fast-forward. When something is in the way (uncommitted changes, a conflict,
+  a failing check), that session's Claude is asked to sort it out and the train tries again.
+- **Conductor** – a session started with *Conductor* on gets tools to list the other sessions, start
+  new ones (in work trees), send them prompts and read their status and changes.
+- **Interlocking** – two sessions in the same folder can't edit the same file during overlapping
+  turns: the second is refused and told who has it. A session can also be given a **territory**
+  (folders it may edit). Shell commands count as far as their text says what they write (a
+  redirection, `sed -i`, `tee`, `rm`, `mv`, `cp`, `git checkout --`/`restore`); what a script does
+  inside isn't seen. Turn interlocking off in Settings.
+- **Conflict forecast** – work trees of one repository are test-merged against each other in the
+  background; a session whose changes would conflict with another's gets a chip naming the files.
+- **Checkpoints** – the files are snapshotted before every prompt (hidden git refs; your branch and
+  index aren't touched). In the Changes panel, pick *Since <prompt>* to see what one turn did,
+  **Roll back** to it, or **Branch off**: a new work tree with the files as they were, and a new
+  session that remembers the conversation up to that prompt and nothing after. Untracked files
+  over 50 MB are left out of checkpoints, and a session's checkpoints go when it's closed.
+- **Revert one part** – hover a hunk in the Changes panel and click **Revert**; right-click a file to
+  discard all its changes. A checkpoint is taken first.
+- **Stuck watchdog** – flags a session that has worked for 10 minutes without a tool call, has run
+  the same command five times, or whose context is 90% full.
+- **While you were away** – come back to a session after a few minutes and a card says what it did
+  meanwhile: prompts, tool calls, files edited, errors and Claude's last message. *Standup* (command
+  palette) gives the same for every session today, ready to copy. **Summarise** / **Write it up**
+  asks Claude's small model for a few written sentences instead (only when clicked: it uses a
+  little of your plan).
+- **Board** (⌘Y / Ctrl+Shift+Y) – sessions in columns (Needs you, Working, Review, Idle, Landed) and
+  the repository's open GitHub issues (needs the `gh` CLI); **Start** opens a session on an issue in
+  its own work tree.
+- **Work tree setup** – per project: files to copy into a new work tree (`.env`…), a setup command
+  (`npm install`), and a base port so each work tree gets its own `PORT`. In the command palette:
+  *Project settings*.
+- **Crews** – save the open sessions as a crew and launch them together later, or start an
+  implementer + reviewer pair in one step.
+
 ## Requirements
 
 - Claude Code installed and logged in (`claude` works in your terminal)
@@ -79,13 +135,31 @@ CI (`.github/workflows/ci.yml`) runs these on every pull request; the Rust tests
 Linux, Windows and macOS.
 
 ```bash
+npm run build:hook                     # once: the hook helper the Rust build bundles
 cd src-tauri && cargo test --release   # backend: pty I/O, flow control, status line, usage, git
 npm run test:ui                        # the app in headless Chromium against a scripted backend
 ```
 
 `npm run test:ui` needs Playwright's Chromium once: `npx playwright install chromium`.
 Its scenarios are ways a session used to freeze, ignore input or end up in a wrong
-state; each one fails on the code before its fix.
+state (each one fails on the code before its fix), and the features above driven by
+the events Claude Code's hooks send. `node tests/ui.mjs "merge train"` runs the scenarios
+whose name contains that text; `SHOTS=<folder>` saves screenshots along the way.
+
+`npm run test:app` (Linux) drives the built app itself: the real window under WebDriver, on a
+virtual display, in a throwaway git repository, with a stand-in for `claude`
+(`tests/app/stub-claude.mjs`) that runs the app's real hooks and follows prompts as small scripts.
+It covers what the scripted backend can't: the hook helper and bridge, checkpoints, interlocking,
+the inbox, the queue, the conflict forecast, the merge train and a race, against real git. It needs
+`npx tauri build --no-bundle` first, plus `tauri-driver` (`cargo install tauri-driver`), WebKit's
+driver and `xvfb` (`apt install webkit2gtk-driver xvfb`). `REAL=1 npm run test:app` uses your real,
+signed-in Claude Code instead for one permission round trip (it spends a little of your plan).
+
+`node tests/perf.mjs` prints how much work the web view does with 8 sessions (idle, terminal
+output, state changes, hook events). For the backend,
+`BENCH_DIR=<a repository> cargo test --release -- --ignored snapshot_speed --nocapture` times
+checkpoints and the conflict forecast there, and `BENCH_FILE=<a transcript> … digest_speed` the
+"while you were away" digest.
 
 ## Releases and updates
 
@@ -145,6 +219,9 @@ The builds aren't code-signed, so the first launch shows a warning:
 | Documents panel | ⌘D | Ctrl+Shift+D |
 | Broadcast a prompt | ⌘J | Ctrl+Shift+J |
 | Conversation history | ⌘O | Ctrl+Shift+O |
+| Inbox | ⌘I | Ctrl+Shift+I |
+| Board | ⌘Y | Ctrl+Shift+Y |
+| Queue a prompt | ⌘E | Ctrl+Shift+E |
 | Maximise / restore pane | ⌘↵ | Ctrl+Shift+↵ |
 | Cycle layout (tabs → side by side → stacked → grid) | ⌘\\ | Ctrl+Shift+\\ |
 | Switch tab | Ctrl+Tab / Ctrl+Shift+Tab | same |
@@ -164,14 +241,74 @@ Apps launched from the Dock or Start menu don't inherit your shell's `PATH`, so 
 
 If the sidebar says **CLI not found**, run `which claude` (or `where claude`) in a terminal and paste the result into Settings.
 
+## How the app hears from Claude
+
+Each session is started with a small `--settings` file that registers five Claude Code hooks
+(`UserPromptSubmit`, `PreToolUse` for edits and shell commands, `PermissionRequest`, `PostToolUse`,
+`Stop`). The hook command is a small helper program installed beside the app (`switchyard-hook`,
+about 2 ms a call; the app's own executable does the same job as `switchyard hook` if that file is
+missing). It passes the event to the running app over a loopback socket (a random port and token
+per run) and prints the app's answer. That answer is how a permission is allowed or denied from the
+inbox and how an edit is refused by interlocking; an empty answer leaves Claude Code to do what it
+normally does, which is also what happens if the app is gone or doesn't answer. A prompt waits for
+its checkpoint (three seconds at most); a finished tool call and the end of a turn are only passed
+on, without waiting. A conductor session gets one more thing: an MCP server (`switchyard-hook mcp`)
+whose tool calls take the same route.
+
+The same events tell the app when to re-read a session's status, usage and documents, so sessions
+aren't polled every two seconds (only every ten, as a safety net).
+
+Your own settings and hooks still apply. A `--settings` file (or JSON) you pass in a session's
+extra arguments is merged with these: your status line and hooks keep working, with the app's
+hooks added after yours.
+
 ## Layout
 
 ```
-src/main.ts            UI: tabs, dialogs, xterm.js sessions
+src/main.ts            UI: tabs, layouts, the new-session dialog, xterm.js sessions
+src/ui.ts              what main.ts and its panels share: DOM helpers, the store, session names
+src/settings.ts        the stored settings and their dialog
+src/changes.ts         changes panel: diffs, checkpoints, review comments, commit and push
+src/documents.ts       documents panel: plans, markdown files, artifact previews
+src/docs.ts            its plain functions: document names, markdown rendering, to-do summary
+src/todos.ts           to-do popover
+src/limits.ts          plan usage limits: bars, rings and the details card
+src/search.ts          search in a terminal
+src/broadcast.ts       one prompt to several sessions
+src/sessionDialog.ts   a session's name and colour
+src/history.ts         conversation history of every project
+src/palette.ts         command palette dialog
+src/updater.ts         update check, download and restart
+src/yard/index.ts      the yard: sets up the features below, and what main.ts calls
+src/yard/types.ts      what main.ts provides, and what the features share
+src/yard/core.ts       helpers, per-session state, the popover
+src/yard/chips.ts      chips on a pane's header
+src/yard/queue.ts      prompt queue
+src/yard/chains.ts     after a turn: the project's check, a reviewer
+src/yard/bridge.ts     hooks (interlocking, checkpoints, permission requests) and the conductor's tools
+src/yard/inbox.ts      permission prompt, always-allow rules, inbox
+src/yard/forecast.ts   conflict forecast
+src/yard/project.ts    per-project settings, work tree setup
+src/yard/race.ts       race
+src/yard/train.ts      merge train
+src/yard/watchdog.ts   stuck, looping, nearly out of context
+src/yard/away.ts       "while you were away", standup
+src/yard/board.ts      board, GitHub issues
+src/yard/crews.ts      crews
+src/yard/palette.ts    the yard's palette commands
+src/yard.ts            their rules as plain functions: permission rules, interlocking, limit pace
 src/style.css
 src-tauri/src/pty.rs   PTY spawn / write / resize / kill, flow control, `claude --version`
 src-tauri/src/extras.rs  conversations (per folder and across projects), git branch, clipboard images
 src-tauri/src/git.rs     worktree paths, changed files and diffs for the changes panel
+src-tauri/src/bridge.rs  the loopback bridge that hooks and the conductor's tools report to
+src-tauri/hook/          the helper program Claude Code runs for each hook (also compiled into the app)
+scripts/build-hook.mjs   builds it where the app's build expects it (`npm run build:hook`)
+tests/ui.mjs, perf.mjs   the web view against a scripted backend: scenarios, and timings
+tests/app.mjs            the built app under WebDriver, with tests/app/stub-claude.mjs for `claude`
+src-tauri/src/yard.rs    checkpoints, rollback, hunk revert, conflict forecast, rebase and fast-forward
+src-tauri/src/tasks.rs   check and setup scripts, file copies into work trees, GitHub issues
+src-tauri/src/digest.rs  what a conversation did since a given time
 src-tauri/src/docs.rs    plans, markdown files and artifacts a conversation produced; artifact previews
 scripts/                 release version and latest.json (used by the Release workflow)
 src/themes.ts          terminal colours for dark and light
