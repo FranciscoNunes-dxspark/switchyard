@@ -210,6 +210,11 @@ function guarded<A extends unknown[]>(fn: (...args: A) => boolean | void): (...a
 
 let nextUid = 0;
 
+/** Opens a link from the terminal in the browser: web addresses only, never in the app. */
+function openLink(uri: string) {
+  if (/^https?:\/\//i.test(uri)) void openUrl(uri);
+}
+
 export class Session implements Sess {
   /** Numbers the session while the app runs (what a conductor session calls it). */
   readonly uid = ++nextUid;
@@ -306,10 +311,24 @@ export class Session implements Sess {
       scrollback: 10000,
       macOptionIsMeta: true,
       theme: TERMINAL_THEMES[resolvedTheme()],
+      // Hyperlinks a program writes (OSC 8; Claude Code's file and web links). Without this,
+      // xterm asks with window.confirm() and opens the link if the answer is truthy; the
+      // dialog plugin's confirm() returns a promise, which always is, so Cancel did nothing.
+      // Open them like plain URLs instead, with the real address shown on hover, since a
+      // hyperlink's text can say anything.
+      linkHandler: {
+        activate: (_e, uri) => openLink(uri),
+        hover: (_e, uri) => {
+          this.body.title = uri;
+        },
+        leave: () => {
+          this.body.removeAttribute("title");
+        },
+      },
     });
     this.term.loadAddon(this.fit);
     this.term.loadAddon(this.search);
-    this.term.loadAddon(new WebLinksAddon((_e, uri) => void openUrl(uri)));
+    this.term.loadAddon(new WebLinksAddon((_e, uri) => openLink(uri)));
     // Open into an unpadded host: FitAddon measures the parent including
     // padding, so padding on the parent would make it propose too many rows/cols.
     this.term.open(this.body.querySelector<HTMLDivElement>(".term-host")!);

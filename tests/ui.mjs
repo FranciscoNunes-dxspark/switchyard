@@ -33,6 +33,7 @@ function fakeBackend() {
       window.__log.push([cmd, args]);
       const call = [cmd, args?.id ?? null, cmd === "pty_write" ? args.data : (args?.bytes ?? null)];
       if (/^pty_(spawn|write|kill|ack)$/.test(cmd) || cmd === "plugin:dialog|message") window.__calls.push(call);
+      if (cmd === "plugin:opener|open_url") window.__calls.push([cmd, args.url]);
       if (cmd === "pty_spawn") {
         await new Promise((r) => setTimeout(r, window.__opt.spawnDelay));
         const id = ++nextPty;
@@ -67,6 +68,7 @@ function fakeBackend() {
     },
   };
   // The tauri-plugin-dialog init script makes window.confirm async like this.
+  window.open = (...a) => { window.__calls.push(["window.open", a[0] ?? null]); return null; };
   window.confirm = async (m) => (await window.__TAURI_INTERNALS__.invoke("plugin:dialog|message", { message: String(m) })) === "Ok";
   window.__send = (id, text) => {
     const c = window.__ch[id];
@@ -629,6 +631,26 @@ const scenarios = {
     const gone = await p.evaluate(() => !document.querySelector(".away-card"));
     const ok = card.line === "1 prompt · 14 tool calls · 5 commands · 2 files edited (a.ts, b.ts) · 1 tool error" && card.msg?.includes("racing") && card.since && gone;
     return [ok, `"${card.line}", dismissed by typing ${gone}`];
+  }],
+  "a hyperlink opens in the browser without a dead confirmation": [1, async (p) => {
+    // An OSC 8 hyperlink whose text isn't its address, as Claude Code writes them.
+    await p.evaluate(() => window.__send(1, "\x1b]8;;https://example.com/docs\x07read the docs\x1b]8;;\x07\r\n"));
+    await p.waitForTimeout(300);
+    const [x, y] = await p.evaluate(() => {
+      const screen = document.querySelector(".term.active .xterm-screen").getBoundingClientRect();
+      const cols = 80;
+      const cell = document.querySelector(".term.active .xterm-rows > div")?.getBoundingClientRect().height ?? 17;
+      return [screen.left + 3.5 * (screen.width / Math.max(cols, 1)), screen.top + cell / 2];
+    });
+    await p.evaluate(() => { window.__calls = []; });
+    await p.mouse.move(x, y);
+    await p.waitForTimeout(150);
+    const title = await p.evaluate(() => document.querySelector(".term.active .term-body").title);
+    await p.mouse.click(x, y);
+    await p.waitForTimeout(300);
+    const calls = await p.evaluate(() => window.__calls.filter((c) => /open|dialog/.test(c[0])).map((c) => c.join(" ")));
+    const ok = title === "https://example.com/docs" && calls.length === 1 && calls[0] === "plugin:opener|open_url https://example.com/docs";
+    return [ok, `hover title ${JSON.stringify(title)}, calls ${JSON.stringify(calls)}`];
   }],
 };
 
